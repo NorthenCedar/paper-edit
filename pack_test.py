@@ -1,0 +1,96 @@
+"""Explicit local check for the packaged runtime and bundled OCR data."""
+def check():
+    import traceback
+    from pathlib import Path
+    target=Path('tmp/selftest.txt')
+    try:
+        from app import Editor, QApplication, STYLE, ROOT, Qt
+        from engine import pdf,load,render,recognize,native,edit,export
+        app=QApplication([]);app.setStyle('Fusion');app.setStyleSheet(STYLE)
+        w=Editor();w.setAttribute(Qt.WA_DontShowOnScreen);w.show()
+        def fail(msg):raise ValueError(msg)
+        w.warn=fail
+        w.start(ROOT/'练习册.pdf')
+        app.processEvents()
+        w.grab().save('tmp/window.png')
+        w.begin(native(w.doc[0])[2])
+        w.nextPage.click()
+        assert w.pageNo.value()==2 and w.pages.currentRow()==1 and not w.active
+        w.prevPage.click()
+        w.modes[5].click()
+        assert w.mode==5 and w.cellRects==[]
+        w.modes[0].click()
+        w.select(78,477)
+        assert w.active.members and w.inline.textCursor().position()==33
+        w.cancel()
+        assert w.dragText((442,452),(78,477))
+        w.applyStyle('bold');w.applyStyle('color',0xc23a23)
+        assert w.apply() and any(t.styles for t in w.lines)
+        w.modes[6].click()
+        w.gesture.press(200,220);w.gesture.release(200,220)
+        w.gesture.press(550,352);w.gesture.release(450,318)
+        assert abs(w.images[0].box.width-400)<1
+        w.modes[0].click()
+        b=native(w.doc[0])[2]
+        w.begin(b,(113,108))
+        assert w.inline.textCursor().position()==2
+        w.inline.selectAll()
+        w.inline.insertPlainText('今天去看一场晚霞')
+        assert w.box.toPlainText()=='今天去看一场晚霞'
+        w.proofreading()
+        assert w.apply()
+        assert '今天去看一场晚霞' in w.page.get_text(sort=True)
+        d=pdf.open(stream=w.raw,filetype='pdf')
+        assert b.family=='微软雅黑 粗体'
+        blocks=recognize(*render(d[1],2),d[1].rect)
+        b=next(x for x in blocks if '来自湖边' in x.text)
+        edit(d,1,b,'一封家书',b.family,b.size,b.color,background='AI 精细')
+        export(d.tobytes(),w.src,'tmp/check.pdf')
+        with pdf.open('tmp/check.pdf') as check:
+            assert '一封家书' in check[1].get_text(sort=True) and '今天去看一场晚霞' in check[0].get_text(sort=True)
+        w.saved=w.raw
+        w.start(ROOT/'表格练习.pdf')
+        w.modes[5].click()
+        w.gesture.press(195,185);w.gesture.release(216,185)
+        assert abs(w.cellRects[0].x1-215)<2
+        w.select(256,186)
+        w.tableButtons['下插行'].click()
+        assert len(w.cellRects)==18 and w.active.kind=='add'
+        w.inline.insertPlainText('临时讨论')
+        w.tableButtons['右插列'].click()
+        assert len(w.cellRects)==24 and '临时讨论' in w.page.get_text()
+        export(w.raw,w.src,'tmp/check-grid.pdf')
+        w.modes[0].click()
+        w.visualOn.setChecked(False);w.findOpen(True);w.needle.setText('自由阅读');w.runSearch()
+        assert len(w.searchItems)==1
+        w.repl.setText('个人阅读');w.replaceFound(False);w.closeFind()
+        assert '个人阅读' in w.page.get_text()
+        w.pageAction('after',0);assert len(w.doc)==3
+        w.armPicture(ROOT/'paper.png');w.placePicture(120,120)
+        assert len(w.images)==1
+        w.pageAction('move',1,2);assert w.index==2 and len(w.images)==1
+        w.modes[0].click();w.select(300,310)
+        w.inline.insertPlainText('页面测试');w.alignment.setCurrentIndex(2);assert w.apply()
+        export(w.raw,w.src,'tmp/check-tools.pdf')
+        import time
+        from document_ops import replace_hits
+        w.saved=w.raw;w.start(ROOT/'练习册.pdf')
+        w.visualOn.setChecked(True);w.findOpen(True);w.needle.setText('湖畔漫步');w.runSearch()
+        while w.searching or w.visualJob:
+            app.processEvents();time.sleep(.01)
+        assert len(w.searchItems)==2 and not w.failedPages
+        assert len(w.visualCache)==2
+        import document_ops as ops
+        visual=[m for m in w.searchItems if m.block.kind=='ocr']
+        visual+=ops.locate(w.doc[0],'出行清单',False,w.visualCache[0])
+        visual+=ops.locate(w.doc[1],'湖边',False,w.visualCache[1])
+        assert len(visual)==3
+        raw=replace_hits(w.raw,visual,'远方',w.visualCache)
+        export(raw,w.src,'tmp/check-visual.pdf')
+        with pdf.open('tmp/check-visual.pdf') as out:
+            assert out[0].get_text().count('远方')==2 and out[1].get_text().count('远方')==1
+        target.write_text('OK',encoding='utf8')
+        return 0
+    except Exception:
+        target.write_text(traceback.format_exc(),encoding='utf8')
+        return 1
