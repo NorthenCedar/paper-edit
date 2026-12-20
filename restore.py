@@ -13,7 +13,12 @@ def session():
     options.intra_op_num_threads=min(6,max(2,(os.cpu_count() or 6)//2))
     options.inter_op_num_threads=1
     options.add_session_config_entry('session.intra_op.allow_spinning','0')
-    return ort.InferenceSession(str(WEIGHTS),options,providers=['CPUExecutionProvider'])
+    avail=set(ort.get_available_providers())
+    providers=[p for p in ('DmlExecutionProvider','CPUExecutionProvider') if p in avail] or ['CPUExecutionProvider']
+    try:
+        return ort.InferenceSession(str(WEIGHTS),options,providers=providers)
+    except Exception:
+        return ort.InferenceSession(str(WEIGHTS),options,providers=['CPUExecutionProvider'])
 
 def prepare(page,block,mode=None):
     from engine import render
@@ -22,47 +27,129 @@ def prepare(page,block,mode=None):
     if mode=='AI 精细':
         # Three overlapping crops at most. The minor axis fits a single tile.
         z=min(7.,1120/max(1,box.width,box.height),422/max(1,min(box.width,box.height)))
+    elif mode=='智能修复' and box.width/max(1.,box.height)>4.8 and box.width>220:
+        # Keep wide complex-background lines crisp enough for multi-tile restoration.
+        z=min(6.,960/max(1,box.width,box.height),422/max(1,min(box.width,box.height)))
     x=(box.x0+box.x1)*.5;y=(box.y0+box.y1)*.5
     import pymupdf as pdf
-    canvas=pdf.Rect(x-256/z,y-256/z,x+256/z,y+256/z)&page.rect
-    if mode=='AI 精细':
-        dx=max(256/z,box.width*.5+56/z)
-        dy=max(256/z,box.height*.5+56/z)
-        canvas=pdf.Rect(x-dx,y-dy,x+dx,y+dy)&page.rect
+    dx=max(256/z,box.width*.5+56/z) if (mode=='AI 精细' or box.width*z>448 or box.height*z>448) else 256/z
+    dy=max(256/z,box.height*.5+56/z) if (mode=='AI 精细' or box.width*z>448 or box.height*z>448) else 256/z
+    canvas=pdf.Rect(x-dx,y-dy,x+dx,y+dy)&page.rect
     source,z,ox,oy=render(page,z,canvas)
     x0=max(0,round(box.x0*z-ox));y0=max(0,round(box.y0*z-oy))
     w=max(1,round(box.width*z));h=max(1,round(box.height*z))
-    patch,_,_,_=render(page,min(5.,2000/max(1,box.width,box.height)),box)
-    return source,patch,(x0,y0,w,h),block.color
+    patch,pz,pox,poy=render(page,min(5.,2000/max(1,box.width,box.height)),box)
+    quad=None
+    if getattr(block,'quad',None) and abs(getattr(block,'angle',0.))>=1.8:
+        quad=tuple((float(px*pz-pox),float(py*pz-poy)) for px,py in block.quad)
+    return source,patch,(x0,y0,w,h),block.color,quad
 
-def detect(arr,color):
-    """Separate strokes from the surrounding paper, even on dark or coloured paper."""
-    rgb=arr.astype(np.float32)
+def _quad_mask(shape,quad):
+    h,w=shape
+    pts=np.array(quad,dtype=np.float32).reshape(-1,2)
+    mask=np.zeros((h,w),np.uint8)
+    cv2.fillConvexPoly(mask,np.rint(pts).astype(np.int32),255)
+    pad=max(3,min(14,round(min(h,w)*.08)))
+    k=pad*2+1
+    return cv2.dilate(mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(k,k)))
+
+def detect(arr,color,quad=None):
+    """Separate strokes from complex, textured, gradient, or mixed dark/light backgrounds."""
     h,w=arr.shape[:2]
     edge=np.vstack([arr[0],arr[-1],arr[:,0],arr[:,-1]]).astype(np.float32)
     bg=np.median(edge,axis=0)
     ink=np.array([(color>>16)&255,(color>>8)&255,color&255],np.float32)
-    delta=ink-bg
-    # Suppress long gradients and textures using local channel contrast.
-    k=min(81,max(5,int(min(w,h)*.58)|1))
+    # Perceptual Lab distance separates colored/shaded strokes cleanly from textured paper/photos.
+    lab=cv2.cvtColor(arr,cv2.COLOR_RGB2LAB).astype(np.float32)
+    ink_lab=cv2.cvtColor(np.uint8([[ink]]),cv2.COLOR_RGB2LAB)[0,0].astype(np.float32)
+    bg_lab=cv2.cvtColor(np.uint8([[bg]]),cv2.COLOR_RGB2LAB)[0,0].astype(np.float32)
+    k=min(71,max(5,int(min(w,h)*.52)|1))
     kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(k,k))
+    # Dual-polarity local backdrop handles gradients and mixed light/dark photo backgrounds.
+    close_bg=cv2.morphologyEx(arr,cv2.MORPH_CLOSE,kernel)
+    open_bg=cv2.morphologyEx(arr,cv2.MORPH_OPEN,kernel)
     light=bg.mean()>=ink.mean()
-    backdrop=cv2.morphologyEx(arr,cv2.MORPH_CLOSE if light else cv2.MORPH_OPEN,kernel)
-    intensity=np.max(cv2.absdiff(arr,backdrop),axis=2)
-    cutoff=max(9,min(55,np.percentile(intensity,97)*.23))
-    norm=np.linalg.norm(delta)
-    distance=np.linalg.norm(rgb-ink,axis=2)
-    if norm>40:
-        near=(distance<max(23,min(100,norm*.40)))
-        mask=near|((intensity>cutoff)&(distance<norm*.81))
-        if np.mean(near)<.004:mask=intensity>cutoff
+    primary_bg=close_bg if light else open_bg
+    alt_bg=open_bg if light else close_bg
+    diff_pri=np.max(cv2.absdiff(arr,primary_bg),axis=2).astype(np.float32)
+    diff_alt=np.max(cv2.absdiff(arr,alt_bg),axis=2).astype(np.float32)
+    # Use perceptual distance to the sampled ink color to disambiguate strokes vs background texture.
+    d_ink=np.linalg.norm(lab-ink_lab,axis=2)
+    d_ref=float(np.linalg.norm(ink_lab-bg_lab))
+    d_local=np.linalg.norm(lab-cv2.cvtColor(primary_bg,cv2.COLOR_RGB2LAB).astype(np.float32),axis=2)
+    # Allow alternate polarity pixels when ink closely matches them (e.g. text crossing light+dark photo).
+    d_alt_local=np.linalg.norm(lab-cv2.cvtColor(alt_bg,cv2.COLOR_RGB2LAB).astype(np.float32),axis=2)
+    contrast=np.where(d_ink<max(24.,d_ref*.42),np.maximum(d_local,d_alt_local),d_local)
+    intensity=np.maximum(diff_pri,np.where(d_ink<max(24.,d_ref*.38),diff_alt,0))
+    cutoff=max(9.,min(52.,float(np.percentile(intensity,97))*.22))
+    lab_cut=max(8.,min(36.,float(np.percentile(contrast,97))*.24))
+    if d_ref>22.:
+        near=d_ink<max(18.,min(65.,d_ref*.38))
+        stroke_band=((intensity>cutoff)|(contrast>lab_cut))&(d_ink<max(32.,d_ref*.84))
+        mask=near|stroke_band
+        if float(np.mean(near))<.003:
+            mask=(intensity>cutoff)|(contrast>lab_cut)
     else:
-        mask=intensity>cutoff
+        mask=(intensity>cutoff)|(contrast>lab_cut)
     mask=mask.astype('uint8')*255
-    if mask.mean()<.5:mask[:]=255
-    radius=max(1,min(5,round(min(w,h)*.036)))
+    if quad is not None:
+        qmask=_quad_mask((h,w),quad)
+        mask=cv2.bitwise_and(mask,qmask)
+    # Remove tiny isolated background grain specks while keeping genuine thin/handwritten strokes.
+    n,labels,stats,_=cv2.connectedComponentsWithStats(mask)
+    if n>2:
+        min_area=max(2,int(min(w,h)*.025))
+        keep=np.zeros(n,dtype=bool)
+        for i in range(1,n):
+            sx,sy,sw,sh,area=stats[i]
+            if area<min_area:continue
+            # Drop border-hugging texture blobs far from the ink color.
+            if d_ref>28. and (sx==0 or sy==0 or sx+sw==w or sy+sh==h):
+                comp_ink=float(np.percentile(d_ink[labels==i],25))
+                if comp_ink>max(42.,d_ref*.78):continue
+            keep[i]=True
+        cleaned=np.where(keep[labels],255,0).astype('uint8')
+        if cleaned.mean()>=.4:
+            mask=cleaned
+    if mask.mean()<.5:
+        mask[:]=_quad_mask((h,w),quad) if quad is not None else 255
+    radius=max(1,min(5,round(min(w,h)*.038)))
     mask=cv2.dilate(mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(radius*2+1,)*2))
+    if quad is not None:
+        mask=cv2.bitwise_and(mask,_quad_mask((h,w),quad))
     return mask,bg
+
+def _match_tone_and_grain(patch,fill,mask):
+    """Align subtle LaMa brightness/tint drift and match paper/photo grain inside the mask."""
+    out=fill.astype(np.float32).copy()
+    src=patch.astype(np.float32)
+    h,w=mask.shape
+    ring_outer=cv2.dilate(mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(11,11)))
+    ring_inner=cv2.dilate(mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(3,3)))
+    ring=(ring_outer>0)&(ring_inner==0)
+    if np.count_nonzero(ring)>=24:
+        delta=np.median(src[ring]-out[ring],axis=0)
+        # Clamp shift gently so we fix real exposure/tint drift without over-correcting edges.
+        out+=np.clip(delta,-10.,10.)
+    # Transfer subtle scanned paper / camera grain so repaired strokes don't look plastic-smooth.
+    unmasked=mask==0
+    if np.count_nonzero(unmasked)>=max(64,int(h*w*.15)):
+        src_y=0.299*src[:,:,0]+0.587*src[:,:,1]+0.114*src[:,:,2]
+        smooth_y=cv2.GaussianBlur(src_y,(5,5),1.0)
+        hi=src_y-smooth_y
+        sigma=float(np.std(hi[unmasked]))
+        fill_y=0.299*out[:,:,0]+0.587*out[:,:,1]+0.114*out[:,:,2]
+        fill_sigma=float(np.std((fill_y-cv2.GaussianBlur(fill_y,(5,5),1.0))[mask>0])) if np.any(mask>0) else 0.
+        need=max(0.,sigma-fill_sigma)
+        if 1.6<=sigma<=15. and need>0.8:
+            seed=(h*73856093 ^ w*19349663 ^ int(src_y.mean()*100)) & 0x7FFFFFFF
+            rng=np.random.default_rng(seed)
+            noise=rng.normal(0.,1.,(h,w)).astype(np.float32)
+            noise=cv2.GaussianBlur(noise,(3,3),0.65)
+            nstd=float(noise.std()) or 1.0
+            grain=noise*(min(need,sigma*.85)/nstd)
+            out+=grain[:,:,None]
+    return np.clip(out,0,255)
 
 def smooth_paper(patch,mask):
     # Fit a plane through unmasked paper, only accept it on very smooth surfaces.
@@ -106,29 +193,44 @@ def fine_restore(source,mask,x,y,w,h):
     return cv2.resize(fill,(mask.shape[1],mask.shape[0]),interpolation=cv2.INTER_CUBIC)
 
 def repair_data(data,mode):
-    source,patch,(x,y,w,h),color=data
-    mask,bg=detect(patch,color)
+    if len(data)==5:
+        source,patch,(x,y,w,h),color,quad=data
+    else:
+        source,patch,(x,y,w,h),color=data
+        quad=None
+    mask,bg=detect(patch,color,quad=quad)
     fill=smooth_paper(patch,mask) if mode=='智能修复' else None
     label='底色拟合'
     if mode=='AI 精细':
         fill=fine_restore(source,mask,x,y,w,h)
         label='LaMa 精细修复'
     if fill is None:
-        # Pad beyond the physical page edge, never stretch the document to a square.
-        height,width=source.shape[:2]
-        view=cv2.copyMakeBorder(source,0,max(0,512-height),0,max(0,512-width),cv2.BORDER_REFLECT)[:512,:512]
-        m=np.zeros((512,512),np.uint8)
-        m[y:y+h,x:x+w]=cv2.resize(mask,(w,h),interpolation=cv2.INTER_AREA)
-        m=cv2.dilate((m>6).astype('uint8'),np.ones((3,3),np.uint8))
-        if mode=='AI 整框':
-            m[y:y+h,x:x+w]=1
-            mask[:]=255
-        inp=np.ascontiguousarray(view.transpose(2,0,1)[None],dtype=np.float32)/255.
-        raw=session().run(['output'],{'image':inp,'mask':m[None,None].astype(np.float32)})[0]
-        if not np.isfinite(raw).all():raise ValueError('模型输出异常，请切换「快速修补」。')
-        area=raw[0,:,y:y+h,x:x+w].transpose(1,2,0)
-        fill=cv2.resize(area,(patch.shape[1],patch.shape[0]),interpolation=cv2.INTER_CUBIC)
-        label='LaMa 局部修复' if mode!='AI 整框' else 'LaMa 整框修复'
+        if mode=='智能修复' and (w>448 or h>448):
+            fill=fine_restore(source,mask,x,y,w,h)
+            label='LaMa 局部修复'
+        else:
+            # Pad beyond the physical page edge, never stretch the document to a square.
+            height,width=source.shape[:2]
+            view=cv2.copyMakeBorder(source,0,max(0,512-height),0,max(0,512-width),cv2.BORDER_REFLECT)[:512,:512]
+            m=np.zeros((512,512),np.uint8)
+            m[y:y+h,x:x+w]=cv2.resize(mask,(w,h),interpolation=cv2.INTER_AREA)
+            m=cv2.dilate((m>6).astype('uint8'),np.ones((3,3),np.uint8))
+            if mode=='AI 整框':
+                if quad is not None:
+                    qfull=_quad_mask(mask.shape,quad)
+                    m[y:y+h,x:x+w]=(cv2.resize(qfull,(w,h),interpolation=cv2.INTER_AREA)>0).astype('uint8')
+                    mask[:]=qfull
+                else:
+                    m[y:y+h,x:x+w]=1
+                    mask[:]=255
+            inp=np.ascontiguousarray(view.transpose(2,0,1)[None],dtype=np.float32)/255.
+            raw=session().run(['output'],{'image':inp,'mask':m[None,None].astype(np.float32)})[0]
+            if not np.isfinite(raw).all():raise ValueError('模型输出异常，请切换「快速修补」。')
+            area=raw[0,:,y:y+h,x:x+w].transpose(1,2,0)
+            fill=cv2.resize(area,(patch.shape[1],patch.shape[0]),interpolation=cv2.INTER_CUBIC)
+            label='LaMa 局部修复' if mode!='AI 整框' else 'LaMa 整框修复'
+    if label!='底色拟合':
+        fill=_match_tone_and_grain(patch,fill,mask)
     alpha=cv2.GaussianBlur(mask,(5,5),.8)[:,:,None].astype(np.float32)/255.
     recovered=np.clip(np.rint(patch*(1-alpha)+fill*alpha),0,255).astype('uint8')
     ok,encoded=cv2.imencode('.png',recovered[:,:,::-1])

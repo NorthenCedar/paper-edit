@@ -13,8 +13,8 @@ class Tools:
     def buildDocumentTools(self,top,v,btn,decorate):
         self.picture=None;self.searchItems=[];self.searchPos=-1;self.searchKey=None
         self.findButton=decorate(btn(' 查找',lambda:self.findOpen(False),'border','查找 Ctrl+F，替换 Ctrl+H'),'search')
-        self.pictureButton=decorate(btn(' 插图',self.pickPicture,'border','插入图片，单击或拖框放置'),'image')
-        self.manageButton=decorate(btn(' 页面',self.pageMenu,'border','增删、复制、移动页面或插入 PDF'),'sheets')
+        self.pictureButton=decorate(btn(' 插图',self.pictureMenu,'border','插入图片、签名或透明印章'),'image')
+        self.manageButton=decorate(btn(' 页面',self.pageMenu,'border','旋转、导出、增删、复制、移动或插入 PDF'),'sheets')
         for item in (self.findButton,self.pictureButton,self.manageButton):top.addWidget(item)
         self.pages.setContextMenuPolicy(Qt.CustomContextMenu)
         self.pages.customContextMenuRequested.connect(self.thumbMenu)
@@ -69,24 +69,71 @@ class Tools:
             self.finishThen(lambda:self.menuFor(dest,self.pages.viewport().mapToGlobal(pos)))
     def pageMenu(self):
         self.finishThen(lambda:self.menuFor(self.index,self.manageButton.mapToGlobal(QPoint(0,self.manageButton.height()))))
+    def selectedPageIndices(self,fallback):
+        rows=sorted({idx.row() for idx in self.pages.selectedIndexes()})
+        return rows if rows and fallback in rows else [fallback]
     def menuFor(self,i,pt):
+        selected=self.selectedPageIndices(i)
+        multi=len(selected)>1
         menu=QMenu(self)
         menu.setStyleSheet('QMenu{background:#faf9f5;border:1px solid #ccd2cc;padding:5px} QMenu::item{padding:7px 16px;border-radius:4px} QMenu::item:selected{background:#e2eee4;color:#165a33}')
-        menu.addSection(f'第 {i+1} 页')
+        menu.addSection(f'已选 {len(selected)} 页' if multi else f'第 {i+1} 页')
         for key,label in [('before','在前面插空白页'),('after','在后面插空白页'),('import','在后面插入 PDF…'),('copy','复制本页'),
-                          ('prev','向前移一页'),('next','向后移一页'),('move','移至指定页…'),('delete','删除本页…')]:
-            if key in ('prev','delete'):menu.addSeparator()
+                          ('rot_cw','顺时针旋转 90°' + (f'（{len(selected)} 页）' if multi else '')),
+                          ('rot_ccw','逆时针旋转 90°' + (f'（{len(selected)} 页）' if multi else '')),
+                          ('export_img','导出本页为高清图片…'),
+                          ('extract','提取所选页为新 PDF…' if multi else '提取本页为新 PDF…'),
+                          ('prev','向前移一页'),('next','向后移一页'),('move','移至指定页…'),
+                          ('delete',f'删除所选 {len(selected)} 页…' if multi else '删除本页…')]:
+            if key in ('rot_cw','export_img','prev','delete'):menu.addSeparator()
             item=menu.addAction(label)
-            item.setEnabled(not ((key=='prev' and i==0) or (key=='next' and i==len(self.doc)-1)
-                                 or (key in ('delete','move') and len(self.doc)==1)))
-            item.triggered.connect(lambda _,k=key:self.pageAction(k,i))
+            disabled=((key=='prev' and i==0) or (key=='next' and i==len(self.doc)-1)
+                      or (key=='move' and len(self.doc)==1)
+                      or (key=='delete' and len(selected)>=len(self.doc)))
+            item.setEnabled(not disabled)
+            item.triggered.connect(lambda _,k=key,sel=selected:self.pageAction(k,i,selected=sel))
         menu.exec(pt);menu.deleteLater()
-    def pageAction(self,key,i,target=None):
+    def pageAction(self,key,i,target=None,selected=None):
         if self.busy:return
         if self.active:
-            self.finishThen(lambda:self.pageAction(key,i,target));return
-        if key=='delete' and QMessageBox.question(self,'删除页面',f'删除第 {i+1} 页？可用 Ctrl+Z 撤销。',
-                    QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
+            self.finishThen(lambda:self.pageAction(key,i,target,selected));return
+        sel=selected or [i]
+        if key in ('rot_cw','rot_ccw'):
+            try:
+                raw,dest=ops.rotate_pages(self.raw,sel,90 if key=='rot_cw' else -90)
+                self.commit(raw,dest)
+                self.toastMsg(f'已旋转 {len(sel)} 页（Ctrl+Z 撤销）')
+            except Exception as e:self.warn(e)
+            return
+        if key=='export_img':
+            path,_=QFileDialog.getSaveFileName(self,'导出页面为图片',str(self.src.parent/(f'{self.src.stem}-第{i+1}页.png')),'PNG 图片 (*.png);;JPEG 图片 (*.jpg)')
+            if path:
+                try:
+                    ops.export_page_image(self.raw,i,path,scale=3.0)
+                    self.toastMsg('已导出高清图片：'+path.split('\\')[-1].split('/')[-1])
+                except Exception as e:self.warn(e)
+            return
+        if key=='extract':
+            suffix=f'第{sel[0]+1}-{sel[-1]+1}页' if len(sel)>1 else f'第{sel[0]+1}页'
+            path,_=QFileDialog.getSaveFileName(self,'提取页面为新 PDF',str(self.src.parent/(f'{self.src.stem}-{suffix}.pdf')),'PDF 文件 (*.pdf)')
+            if path:
+                if not path.lower().endswith('.pdf'):path+='.pdf'
+                try:
+                    ops.extract_pages(self.raw,sel,path)
+                    self.toastMsg(f'已提取 {len(sel)} 页到新 PDF')
+                except Exception as e:self.warn(e)
+            return
+        if key=='delete':
+            msg=f'删除所选 {len(sel)} 页？可用 Ctrl+Z 撤销。' if len(sel)>1 else f'删除第 {i+1} 页？可用 Ctrl+Z 撤销。'
+            if QMessageBox.question(self,'删除页面',msg,QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
+            if len(sel)>1:
+                try:
+                    raw,dest=ops.delete_pages(self.raw,sel)
+                    self.commit(raw,dest)
+                    self.pages.scrollToItem(self.pages.item(dest))
+                    self.toastMsg(f'已删除 {len(sel)} 页，剩余 {len(self.doc)} 页')
+                except Exception as e:self.warn(e)
+                return
         if key in ('prev','next'):target=i+(-1 if key=='prev' else 1);key='move'
         if key=='move' and target is None:
             value,ok=QInputDialog.getInt(self,'移动页面',f'将第 {i+1} 页移至',i+1,1,len(self.doc))
@@ -103,6 +150,49 @@ class Tools:
             self.status.setText(f'当前第 {dest+1} 页，共 {len(self.doc)} 页。Ctrl+Z 撤销。')
         except Exception as e:self.warn(e)
 
+    def pictureMenu(self):
+        if self.active:self.finishThen(self.pictureMenu);return
+        import stamps
+        menu=QMenu(self)
+        menu.setStyleSheet('QMenu{background:#faf9f5;border:1px solid #ccd2cc;padding:5px} QMenu::item{padding:7px 16px;border-radius:4px} QMenu::item:selected{background:#e2eee4;color:#165a33}')
+        a1=menu.addAction('插入本地图片…'); a1.triggered.connect(self.pickPicture)
+        a2=menu.addAction('导入签名 / 印章（自动去白底）…'); a2.triggered.connect(self.importStamp)
+        saved=stamps.list_stamps(self.dataDir())
+        if saved:
+            menu.addSeparator()
+            menu.addSection('本地签名 / 印章库')
+            for p in saved[:12]:
+                act=menu.addAction(p.stem)
+                act.triggered.connect(lambda _,sp=str(p):self.armPicture(sp))
+            sub=menu.addMenu('删除已存图章')
+            for p in saved[:12]:
+                dact=sub.addAction('删除  '+p.stem)
+                dact.triggered.connect(lambda _,sp=p:self.removeStamp(sp))
+        menu.exec(self.pictureButton.mapToGlobal(QPoint(0,self.pictureButton.height())))
+        menu.deleteLater()
+    def importStamp(self):
+        if self.active:self.finishThen(self.importStamp);return
+        import stamps
+        path,_=QFileDialog.getOpenFileName(self,'选择签名或印章图片',str(self.src.parent),'图片 (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)')
+        if not path:return
+        try:
+            pic=stamps.extract_stamp(path)
+            name,ok=QInputDialog.getText(self,'保存到图章库','已自动去除白底。输入名称保存到常用签名/印章库（取消则仅本次使用）：',text=ops.pdf.Path(path).stem if hasattr(ops.pdf,'Path') else __import__('pathlib').Path(path).stem)
+            if ok and name.strip():
+                stamps.save_stamp(self.dataDir(),name.strip(),pic[0])
+                self.toastMsg(f'已保存图章「{name.strip()}」，点击纸面放置')
+            pm=QPixmap(); pm.loadFromData(pic[0])
+            self.closeFind(); self.setMode(0)
+            self.picture=pic; self.picturePixmap=pm; self.picturePoint=None
+            self.status.setText('透明签名/印章已就绪：单击放置，或拖框缩放。Esc 取消。')
+            self.paper.setCursor(Qt.CrossCursor)
+        except Exception as e:self.warn(e)
+    def removeStamp(self,path):
+        import stamps
+        try:
+            stamps.delete_stamp(path)
+            self.toastMsg('已从图章库移除：'+path.stem)
+        except Exception as e:self.warn(e)
     def pickPicture(self):
         if self.active:self.finishThen(self.pickPicture);return
         path,_=QFileDialog.getOpenFileName(self,'插入图片',str(self.src.parent),'图片 (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)')
@@ -148,6 +238,8 @@ class Tools:
             p.restore()
 
     def escapeAction(self):
+        if getattr(self,'pickingColor',False):
+            self.stopColorPick();self.status.setText('已取消吸色。');return
         if self.pages.origin:
             self.pages.stopDrag();self.status.setText("已取消移动页面。");return
         if self.active or self.gesture.start:self.cancel()

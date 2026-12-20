@@ -66,15 +66,13 @@ def draw_exact(page,source,line,x,y,size,color,measure):
 
 def fit_scan(crop,text,family,z,initial):
     """Estimate true ink height and baseline instead of using the padded OCR box."""
-    import numpy as np,cv2
-    from engine import specimen_font
+    import numpy as np
+    from engine import specimen_font,ink_mask
     h,w=crop.shape[:2]
     if not text.strip() or min(h,w)<8:return initial,0.,0.
-    gray=cv2.cvtColor(crop,cv2.COLOR_RGB2GRAY)
-    if np.median(gray)<120:gray=255-gray
-    _,mask=cv2.threshold(gray,0,255,cv2.THRESH_OTSU|cv2.THRESH_BINARY_INV)
-    yy,xx=np.where(mask)
-    if len(xx)<12:return initial,0.,0.
+    mask,_=ink_mask(crop)
+    yy,xx=np.where(mask>0)
+    if len(xx)<12 or len(xx)>.62*h*w:return initial,0.,0.
     # Reject isolated specks without dropping the thin ends of 一 or a serif.
     columns=np.flatnonzero(np.bincount(xx)>=max(1,int(h*.018)))
     if not len(columns):return initial,0.,0.

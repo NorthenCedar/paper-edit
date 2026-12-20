@@ -23,10 +23,13 @@ def font(name):
 # Bundle no system font files. Resolve installed faces by PostScript, family and style.
 for name,file in {
     '微软雅黑 细体':'msyhl.ttc','等线':'Deng.ttf','等线 粗体':'Dengb.ttf','等线 细体':'Dengl.ttf',
-    '华文细黑':'STXIHEI.TTF','隶书':'SIMLI.TTF','幼圆':'SIMYOU.TTF',
+    '华文细黑':'STXIHEI.TTF','华文楷体':'STKAITI.TTF','华文行楷':'STXINGKA.TTF','方正舒体':'FZSTK.TTF',
+    '华文仿宋':'STFANGSO.TTF','华文宋体':'STSONG.TTF','华文中宋':'STZHONGS.TTF','方正姚体':'FZYTK.TTF',
+    '隶书':'SIMLI.TTF','幼圆':'SIMYOU.TTF',
     'Times New Roman Bold':'timesbd.ttf','Times New Roman Italic':'timesi.ttf','Times New Roman Bold Italic':'timesbi.ttf',
     'Arial Italic':'ariali.ttf','Arial Bold Italic':'arialbi.ttf','Arial Narrow':'arialn.ttf',
     'Calibri Bold':'calibrib.ttf','Calibri Italic':'calibrii.ttf','Calibri Bold Italic':'calibriz.ttf',
+    'Segoe Print':'segoepr.ttf','Segoe Script':'segoesc.ttf','Ink Free':'Inkfree.ttf','Bradley Hand':'BRADHITC.TTF','Comic Sans MS':'comic.ttf',
     'Courier New':'cour.ttf','Courier New Bold':'courbd.ttf','Consolas':'consola.ttf','Consolas Bold':'consolab.ttf',
     'Verdana':'verdana.ttf','Verdana Bold':'verdanab.ttf','Georgia':'georgia.ttf','Georgia Bold':'georgiab.ttf',
     'Tahoma':'tahoma.ttf','Tahoma Bold':'tahomabd.ttf'}.items():
@@ -65,6 +68,8 @@ def specimen_font(family):
     from PIL import ImageFont
     return ImageFont.truetype(fontpath(family),48)
 
+SCRIPT_FONTS={'华文行楷','方正舒体','Segoe Print','Segoe Script','Ink Free','Bradley Hand','Comic Sans MS'}
+
 def visual_match(image,text):
     """Compare normalized silhouettes of the same short string at a common scale."""
     import cv2
@@ -82,14 +87,19 @@ def visual_match(image,text):
         text=text[:16]
         image=image[:,:max(1,round(image.shape[1]*len(text)/len(original)))]
     width=min(720,max(64,round(image.shape[1]*42/image.shape[0])))
-    gray=cv2.cvtColor(image,cv2.COLOR_RGB2GRAY)
-    if np.median(gray)<120:gray=255-gray
-    _,mask=cv2.threshold(gray,0,255,cv2.THRESH_BINARY_INV|cv2.THRESH_OTSU)
+    # Run Otsu on local-backdrop contrast instead of raw gray: immune to gradients/photos
+    # while preserving exact stroke thickness (doesn't fatten thin Songti into Heiti).
+    _,combined=ink_mask(image)
+    norm_u8=np.clip(np.rint(combined*(255./max(1.,float(combined.max())))),0,255).astype('uint8')
+    _,mask=cv2.threshold(norm_u8,0,255,cv2.THRESH_BINARY|cv2.THRESH_OTSU)
     cnt,labels,stats,_=cv2.connectedComponentsWithStats(mask)
-    noise=stats[:,cv2.CC_STAT_AREA]<max(2,gray.shape[0]*.03)
-    mask[noise[labels]]=0
+    if cnt>1:
+        noise=stats[:,cv2.CC_STAT_AREA]<max(2,image.shape[0]*.03)
+        mask[noise[labels]]=0
     target=norm(mask)
-    options=['Arial','Arial Bold','Times New Roman','Calibri','Consolas'] if text.isascii() else ['微软雅黑','微软雅黑 粗体','宋体','楷体','黑体','仿宋','等线']
+    options=(['Arial','Arial Bold','Times New Roman','Calibri','Consolas','Segoe Print','Ink Free','Segoe Script','Bradley Hand']
+             if text.isascii() else
+             ['微软雅黑','微软雅黑 粗体','宋体','楷体','黑体','仿宋','等线','华文楷体','华文行楷','方正舒体'])
     best=options[0];best_err=1e6
     if target is None:return best
     for face in options:
@@ -102,6 +112,7 @@ def visual_match(image,text):
         sample=norm(np.array(im))
         if sample is None:continue
         diff=cv2.absdiff(sample,target).mean()+abs(sample.mean()-target.mean())*.52
+        if face in SCRIPT_FONTS:diff*=1.05
         if diff<best_err:best=face;best_err=diff
     return best
 
@@ -126,6 +137,8 @@ class Block:
     ink_offset: float=0.
     members: tuple=()
     styles: tuple=()
+    angle: float=0.
+    quad: tuple=()
 
 def native(page):
     result=[]
@@ -213,31 +226,116 @@ def model():
     return RapidOCR(intra_op_num_threads=4,inter_op_num_threads=1)
 
 def ink_mask(arr):
+    """Extract foreground text strokes robustly over textured, gradient, or mixed backgrounds."""
     import cv2
     gray=cv2.cvtColor(arr,cv2.COLOR_RGB2GRAY)
     edge=np.hstack([gray[0],gray[-1],gray[:,0],gray[:,-1]])
     light=np.median(edge)>120
     k=max(3,min(51,int(min(gray.shape)*.45)|1))
-    bg=cv2.morphologyEx(gray,cv2.MORPH_CLOSE if light else cv2.MORPH_OPEN,
-                         cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(k,k)))
-    diff=cv2.absdiff(gray,bg)
-    limit=max(10,min(65,int(np.percentile(diff,96)*.26)))
-    mask=(diff>limit).astype('uint8')*255
-    return mask,diff
+    kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(k,k))
+    bg_primary=cv2.morphologyEx(gray,cv2.MORPH_CLOSE if light else cv2.MORPH_OPEN,kernel)
+    diff=cv2.absdiff(gray,bg_primary)
+    # Include Lab chromatic contrast so colored text on equal-luminance backgrounds is preserved.
+    lab=cv2.cvtColor(arr,cv2.COLOR_RGB2LAB).astype(np.float32)
+    ab_edge=np.vstack([lab[0,:,1:],lab[-1,:,1:],lab[:,0,1:],lab[:,-1,1:]])
+    ab_med=np.median(ab_edge,axis=0)
+    chroma=np.linalg.norm(lab[:,:,1:]-ab_med,axis=2)
+    combined=np.maximum(diff.astype(np.float32),chroma*.85)
+    limit=max(10.,min(65.,float(np.percentile(combined,96))*.26))
+    mask=(combined>limit).astype('uint8')*255
+    return mask,combined
+
+def sample_ink_color(crop,mask,diff):
+    """Sample ink color from stroke core pixels to avoid background bleed on thin/antialiased edges."""
+    import cv2
+    if not np.any(mask>0):return [25,32,36]
+    dist=cv2.distanceTransform((mask>0).astype('uint8'),cv2.DIST_L2,3)
+    peak=float(dist.max())
+    core=(mask>0)&(diff>=np.percentile(diff[mask>0],75))
+    if peak>=1.6:
+        ridge=core&(dist>=peak*.45)
+        if np.count_nonzero(ridge)>=6:core=ridge
+    ink=crop[core]
+    if not len(ink):ink=crop[mask>0]
+    return np.median(ink,axis=0).astype(int).tolist() if len(ink) else [25,32,36]
+
+def enhance_contrast(arr):
+    """Normalize uneven illumination and lift faint handwriting / complex-bg contrast."""
+    import cv2
+    lab=cv2.cvtColor(arr,cv2.COLOR_RGB2LAB)
+    l,a,b=cv2.split(lab)
+    tile=max(4,min(8,min(arr.shape[:2])//24 or 4))
+    clahe=cv2.createCLAHE(clipLimit=2.6,tileGridSize=(tile,tile))
+    merged=cv2.merge([clahe.apply(l),a,b])
+    return cv2.cvtColor(merged,cv2.COLOR_LAB2RGB)
+
+def polygon_geometry(pts):
+    """Order 4 OCR polygon vertices as (TL, TR, BR, BL), returning angle (deg) and true (w, h)."""
+    p=np.array(pts,dtype=np.float32).reshape(4,2)
+    # Identify the two longer (text-direction) edges vs short (height) edges.
+    edges=[(i,(i+1)%4,float(np.hypot(*(p[(i+1)%4]-p[i])))) for i in range(4)]
+    pair0=(edges[0][2]+edges[2][2])*.5
+    pair1=(edges[1][2]+edges[3][2])*.5
+    if pair1>pair0*1.15:
+        p=np.roll(p,-1,axis=0)
+    # Ensure p[0]->p[1] runs left-to-right (or top-to-bottom if nearly vertical).
+    dx,dy=float(p[1,0]-p[0,0]),float(p[1,1]-p[0,1])
+    if dx<0 or (abs(dx)<1e-3 and dy<0):
+        p=np.array([p[2],p[3],p[0],p[1]],dtype=np.float32)
+    # Ensure p[3] is below p[0] relative to the top edge normal.
+    v01=p[1]-p[0]; v03=p[3]-p[0]
+    if v01[0]*v03[1]-v01[1]*v03[0]<0:
+        p=np.array([p[3],p[2],p[1],p[0]],dtype=np.float32)
+    top_v=p[1]-p[0]; bot_v=p[2]-p[3]
+    avg_v=(top_v+bot_v)*.5
+    angle=math.degrees(math.atan2(float(avg_v[1]),float(avg_v[0])))
+    if angle>90:angle-=180
+    elif angle<=-90:angle+=180
+    rot_w=max(2.,float((np.hypot(*top_v)+np.hypot(*bot_v))*.5))
+    rot_h=max(2.,float((np.hypot(*(p[3]-p[0]))+np.hypot(*(p[2]-p[1])))*.5))
+    if abs(angle)<1.8 or abs(angle)>65.:
+        angle=0.
+    return p,angle,rot_w,rot_h
+
+def deskew_crop(image,quad_px,rot_w,rot_h):
+    """Perspective-warp an oriented text quad into a crisp upright rectangular crop."""
+    import cv2
+    w=max(8,int(round(rot_w)))
+    h=max(8,int(round(rot_h)))
+    dst=np.array([[0,0],[w-1,0],[w-1,h-1],[0,h-1]],dtype=np.float32)
+    M=cv2.getPerspectiveTransform(quad_px.astype(np.float32),dst)
+    return cv2.warpPerspective(image,M,(w,h),flags=cv2.INTER_CUBIC,borderMode=cv2.BORDER_REPLICATE)
+
+def _rec_best(ocr,crops,current_text,current_score,min_gain=0.04):
+    """Run direct recognizer on upright/enhanced crops and accept only confident improvements."""
+    best_t,best_s=current_text,float(current_score)
+    valid=[c[:,:,::-1].copy() for c in crops if c is not None and min(c.shape[:2])>=6]
+    if not valid:return best_t,best_s
+    try:
+        recs,_=ocr.text_rec(valid)
+    except Exception:
+        return best_t,best_s
+    for txt,sc in (recs or []):
+        txt=(txt or '').strip(); sc=float(sc or 0.)
+        if not txt:continue
+        if (not best_t and sc>=0.30) or (sc>=best_s+min_gain):
+            best_t,best_s=txt,sc
+    return best_t,best_s
 
 def stroke_bounds(image,a,b,c,d):
-    # OCR can cut through a thin initial or final stroke. Extend only connected
-    # strokes, with a small paper margin and a hard cap on growth.
+    # OCR can cut through a thin initial/final stroke or descender (g/y/p/q). Extend
+    # connected strokes with a small margin and a hard cap on growth.
     import cv2
     h,w=image.shape[:2]
-    pad=max(2,min(round((d-b)*.20),28))
+    pad=max(3,min(round((d-b)*.20),28))
     l,t=max(0,a-pad),max(0,b-pad)
     r,u=min(w,c+pad),min(h,d+pad)
+    margin=min(4,max(2,round((d-b)*.045)))
     mask,_=ink_mask(image[t:u,l:r])
-    if np.mean(mask>0)>.35:return a,b,c,d
+    if np.mean(mask>0)>.35:
+        return max(0,a-margin),max(0,b-margin),min(w,c+margin),min(h,d+margin)
     n,labels,stats,_=cv2.connectedComponentsWithStats(mask)
     ids=np.unique(labels[b-t:d-t,a-l:c-l])
-    margin=min(4,max(1,round((d-b)*.035)))
     left,top,right,bottom=a,b,c,d
     for i in ids:
         if not i:continue
@@ -245,34 +343,135 @@ def stroke_bounds(image,a,b,c,d):
         if area<3 or sw>=r-l or sh>=u-t:continue
         left=min(left,x+l-margin);right=max(right,x+l+sw+margin)
         top=min(top,y+t-margin);bottom=max(bottom,y+t+sh+margin)
-    return max(l,left),max(t,top),min(r,right),min(u,bottom)
+    return max(l,min(left,a-1)),max(t,min(top,b-1)),min(r,max(right,c+1)),min(u,max(bottom,d+margin))
+
+def _merge_focused_row(found):
+    """Merge horizontal word fragments on the same row inside a user-selected box."""
+    if not found or len(found)<2:return found
+    items=[]
+    for poly,txt,sc in found:
+        pts=np.array(poly,dtype=np.float32).reshape(4,2)
+        _,ang,rw,rh=polygon_geometry(pts)
+        a,b=pts.min(0); c,d=pts.max(0)
+        items.append([pts,txt,float(sc),ang,float(a),float(b),float(c),float(d)])
+    items.sort(key=lambda it:(it[5],it[4]))
+    rows=[]
+    for it in items:
+        placed=False
+        for row in rows:
+            ref=row[-1]
+            if abs(ref[3])>=6. or abs(it[3])>=6. or abs(ref[3]-it[3])>=5.:continue
+            h_ref=max(1.,ref[7]-ref[5]); h_it=max(1.,it[7]-it[5])
+            ov=min(ref[7],it[7])-max(ref[5],it[5])
+            if ov>=.45*min(h_ref,h_it) and .50<=h_it/h_ref<=2.0:
+                row.append(it); placed=True; break
+        if not placed:rows.append([it])
+    merged=[]
+    for row in rows:
+        row.sort(key=lambda it:it[4])
+        if len(row)==1:
+            it=row[0]; merged.append((it[0].tolist(),it[1],it[2]))
+            continue
+        cur=[row[0]]
+        for it in row[1:]:
+            prev=cur[-1]
+            gap=it[4]-prev[6]
+            h_avg=((prev[7]-prev[5])+(it[7]-it[5]))*.5
+            if gap<=h_avg*2.2:
+                cur.append(it)
+            else:
+                pts=np.vstack([x[0] for x in cur])
+                a,b=pts.min(0); c,d=pts.max(0)
+                txt=''
+                for x in cur:
+                    t=x[1].strip()
+                    if txt and txt[-1:].isascii() and t[:1].isascii():txt+=' '
+                    txt+=t
+                merged.append(([[a,b],[c,b],[c,d],[a,d]],txt,min(x[2] for x in cur)))
+                cur=[it]
+        pts=np.vstack([x[0] for x in cur])
+        a,b=pts.min(0); c,d=pts.max(0)
+        txt=''
+        for x in cur:
+            t=x[1].strip()
+            if txt and txt[-1:].isascii() and t[:1].isascii():txt+=' '
+            txt+=t
+        merged.append(([[a,b],[c,b],[c,d],[a,d]],txt,min(x[2] for x in cur)))
+    return merged
 
 import threading
 _reader_lock=threading.Lock()
 
-def recognize(image,z,x,y,limit):
+def recognize(image,z,x,y,limit,focused=False):
     with _reader_lock:
-        return _recognize_locked(image,z,x,y,limit)
+        return _recognize_locked(image,z,x,y,limit,focused=focused)
 
-def _recognize_locked(image,z,x,y,limit):
-    found,_=model()(image[:,:,::-1].copy())
+def _recognize_locked(image,z,x,y,limit,focused=False):
+    import cv2
+    ocr=model()
+    pad=0
+    work=image
+    if focused and min(image.shape[:2])>=8:
+        pad=max(16,min(36,round(min(image.shape[:2])*.32)))
+        work=cv2.copyMakeBorder(image,pad,pad,pad,pad,cv2.BORDER_REPLICATE)
+    found,_=ocr(work[:,:,::-1].copy())
+    # Retry with contrast normalization & looser detection on difficult handwritten / low-contrast boxes.
+    if focused and (not found or max(float(s) for _,_,s in found)<0.65):
+        enh=enhance_contrast(work)
+        try:
+            alt,_=ocr(enh[:,:,::-1].copy(),box_thresh=0.28,thresh=0.18)
+        except TypeError:
+            alt,_=ocr(enh[:,:,::-1].copy())
+        if alt and (not found or max(float(s) for _,_,s in alt)>max(float(s) for _,_,s in found)+0.04):
+            found=alt
+    # Final fallback for tight user-selected handwritten/stylized single-line boxes missed by DBNet.
+    if focused and not found and min(image.shape[:2])>=8:
+        txt,sc=_rec_best(ocr,[image,enhance_contrast(image)],'',0.,min_gain=0.)
+        if txt:
+            h0,w0=image.shape[:2]
+            found=[([[pad,pad],[pad+w0-1,pad],[pad+w0-1,pad+h0-1],[pad,pad+h0-1]],txt,sc)]
+    if focused and found and len(found)>1:
+        found=_merge_focused_row(found)
     out=[]
+    h_img,w_img=image.shape[:2]
     for polygon,txt,score in (found or []):
-        pts=np.array(polygon)
-        a,b=np.maximum(0,np.floor(pts.min(0)).astype(int))
-        c,d=np.minimum([image.shape[1],image.shape[0]],np.ceil(pts.max(0)).astype(int))
+        pts=np.array(polygon,dtype=np.float32)-pad
+        pts[:,0]=np.clip(pts[:,0],0,max(0,w_img-1))
+        pts[:,1]=np.clip(pts[:,1],0,max(0,h_img-1))
+        quad_px,angle,rot_w,rot_h=polygon_geometry(pts)
+        a,b=np.maximum(0,np.floor(quad_px.min(0)).astype(int))
+        c,d=np.minimum([w_img,h_img],np.ceil(quad_px.max(0)).astype(int))
         if d<=b+1 or c<=a+1: continue
-        a,b,c,d=stroke_bounds(image,a,b,c,d)
-        crop=image[b:d,a:c]
-        mask,diff=ink_mask(crop)
-        ink=crop[(mask>0)&(diff>=np.percentile(diff,94))]
-        col=np.median(ink,axis=0).astype(int) if len(ink) else [25,32,36]
-        rect=pdf.Rect((a+x)/z,(b+y)/z,(c+x)/z,(d+y)/z)&limit
-        if rect.is_empty: continue
-        face=visual_match(crop,txt)
-        size=min(rect.height*.9,rect.width/max(.3,specimen_font(face).getlength(txt)/48))
-        size,base,offset=faces.fit_scan(crop,txt,face,z,size)
-        out.append(Block(rect,txt,round(max(4,size),1),face,int(col[0]*65536+col[1]*256+col[2]),'ocr',base,float(score),ink_offset=offset))
+        if abs(angle)>=1.8:
+            crop=deskew_crop(image,quad_px,rot_w,rot_h)
+            txt,score=_rec_best(ocr,[crop,enhance_contrast(crop)],txt,score,min_gain=0.02)
+            mask,diff=ink_mask(crop)
+            col=sample_ink_color(crop,mask,diff)
+            rect=pdf.Rect((a+x)/z,(b+y)/z,(c+x)/z,(d+y)/z)&limit
+            if rect.is_empty: continue
+            quad_pdf=tuple((float((px+x)/z),float((py+y)/z)) for px,py in quad_px)
+            face=visual_match(crop,txt)
+            w_pt,h_pt=rot_w/z,rot_h/z
+            size=min(h_pt*.9,w_pt/max(.3,specimen_font(face).getlength(txt)/48))
+            size,base,offset=faces.fit_scan(crop,txt,face,z,size)
+            out.append(Block(rect,txt,round(max(4,size),1),face,int(col[0]*65536+col[1]*256+col[2]),'ocr',
+                             base,float(score),ink_offset=offset,angle=round(angle,2),quad=quad_pdf))
+        else:
+            a,b,c,d=stroke_bounds(image,a,b,c,d)
+            if any(ch in 'gjpqy' for ch in txt):
+                d=min(h_img,d+max(2,round((d-b)*.10)))
+            crop=image[b:d,a:c]
+            if float(score)<0.82 and min(crop.shape[:2])>=8:
+                txt,score=_rec_best(ocr,[enhance_contrast(crop)],txt,score,min_gain=0.04)
+            mask,diff=ink_mask(crop)
+            col=sample_ink_color(crop,mask,diff)
+            rect=pdf.Rect((a+x)/z,(b+y)/z,(c+x)/z,(d+y)/z)&limit
+            if rect.is_empty: continue
+            face=visual_match(crop,txt)
+            size=min(rect.height*.9,rect.width/max(.3,specimen_font(face).getlength(txt)/48))
+            size,base,offset=faces.fit_scan(crop,txt,face,z,size)
+            out.append(Block(rect,txt,round(max(4,size),1),face,int(col[0]*65536+col[1]*256+col[2]),'ocr',
+                             base,float(score),ink_offset=offset))
     return out
 
 def repair(page,box,mode):
@@ -337,10 +536,50 @@ def erase_text(page,block):
         page.add_redact_annot(r,fill=False,cross_out=False)
     page.apply_redactions(images=0,graphics=0,text=0)
 
-def edit(doc,index,block,text,family,size,color,flow='适应原框',background='快速修补',patch=None,report=None,styles=(),alignment=None,latin=None):
+def _rotated_quad_for_box(box,angle,quad=()):
+    """Compute a centered rotated quad for manual angle adjustment on OCR blocks."""
+    rad=math.radians(angle)
+    ux,uy=math.cos(rad),math.sin(rad)
+    vx,vy=-uy,ux
+    if len(quad)==4:
+        tl,tr,br,bl=quad
+        cx=sum(p[0] for p in quad)/4.; cy=sum(p[1] for p in quad)/4.
+        rw=(math.hypot(tr[0]-tl[0],tr[1]-tl[1])+math.hypot(br[0]-bl[0],br[1]-bl[1]))*.5
+        rh=(math.hypot(bl[0]-tl[0],bl[1]-tl[1])+math.hypot(br[0]-tr[0],br[1]-tr[1]))*.5
+    else:
+        cx,cy=(box.x0+box.x1)*.5,(box.y0+box.y1)*.5
+        rw,rh=box.width,box.height
+    hw,hh=rw*.5,rh*.5
+    return (
+        (cx-hw*ux-hh*vx,cy-hw*uy-hh*vy),
+        (cx+hw*ux-hh*vx,cy+hw*uy-hh*vy),
+        (cx+hw*ux+hh*vx,cy+hw*uy+hh*vy),
+        (cx-hw*ux+hh*vx,cy-hw*uy+hh*vy),
+    )
+
+def edit(doc,index,block,text,family,size,color,flow='适应原框',background='快速修补',patch=None,report=None,styles=(),alignment=None,latin=None,angle=None,blend=False):
+    from dataclasses import replace as dc_replace
     text,marks=rich.normalize(text,styles)
     page=doc[index];origin=block
     align='left';why='原框'
+    eff_angle=float(origin.angle if angle is None else angle)
+    eff_quad=origin.quad
+    if origin.kind=='ocr' and abs(eff_angle)>=1.8:
+        if angle is not None and abs(eff_angle-getattr(origin,'angle',0.))>=0.05:
+            eff_quad=_rotated_quad_for_box(origin.box,eff_angle,origin.quad)
+        elif len(eff_quad)!=4:
+            eff_quad=_rotated_quad_for_box(origin.box,eff_angle)
+    elif origin.kind=='ocr' and angle is not None and abs(eff_angle)<1.8:
+        eff_angle=0.; eff_quad=()
+    tilted=origin.kind=='ocr' and abs(eff_angle)>=1.8 and len(eff_quad)==4
+    rot_w=rot_h=0.
+    if tilted:
+        tl,tr,br,bl=eff_quad
+        rot_w=max(2.,(math.hypot(tr[0]-tl[0],tr[1]-tl[1])+math.hypot(br[0]-bl[0],br[1]-bl[1]))*.5)
+        rot_h=max(2.,(math.hypot(bl[0]-tl[0],bl[1]-tl[1])+math.hypot(br[0]-tr[0],br[1]-tr[1]))*.5)
+        work_block=dc_replace(origin,box=pdf.Rect(0,0,rot_w,rot_h),areas=(pdf.Rect(0,0,rot_w,rot_h),))
+    else:
+        work_block=block
     resource=None
     if origin.kind=='text' and origin.family==family and text.strip():
         try:resource=faces.original_codes(page,origin)
@@ -350,6 +589,9 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
         rows,extra=[text],[]
         if any(not font(family).has_glyph(ord(c),fallback=0) for c in text):
             raise ValueError('字体缺字，请手动选择字体。')
+    elif tilted:
+        rows,extra,size,top=layout(work_block,text,family,size,'适应原框' if flow=='智能排版' else flow)
+        why='倾斜原位'
     elif origin.cell is not None:
         block,rows,extra,size,top,align,why=cells.layout_cell(origin,text,family,size,flow)
     elif flow=='智能排版':
@@ -364,7 +606,8 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
     else:
         rows,extra,size,top=layout(block,text,family,size,flow)
     if not latin and origin.kind=='ocr' and not origin.cell and origin.baseline and len(rows)==1:
-        top=min(block.box.height-size*.08,max(.72*size,origin.baseline))
+        box_h=rot_h if tilted else block.box.height
+        top=min(box_h-size*.08,max(.72*size,origin.baseline))
     r=pdf.Rect(block.box)
     if alignment:
         align=alignment
@@ -375,6 +618,10 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
             from document_ops import line_frame
             r=line_frame(page,origin,r)
     if report is not None:report.update(reason=why,align=align,box=r,rows=len(rows),size=size)
+    orig_crop=None
+    if block.kind=='ocr' and blend and rows:
+        orig_crop=render(page,min(4.,1600/max(1.,origin.box.width,origin.box.height)),origin.box)[0]
+    blended_visual=False
     if block.kind=='text':erase_text(page,block if why=='仅改动差异文字' else origin)
     elif block.kind=='ocr':
         if any((origin.box & pdf.Rect(w[:4])).get_area()>0 for w in page.get_text('words')):
@@ -383,29 +630,58 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
             if patch is None:
                 import restore
                 patch=restore.repair_data(restore.prepare(page,origin,background),background)
-            page.insert_image(origin.box,stream=patch[0],keep_proportion=False)
-            if report is not None:report.update(repair=patch[1])
+            stream=patch[0]
+            if blend and rows and not marks:
+                fits_patch=(not tilted) or all((origin.box+(-1,-1,1,1)).contains(pdf.Point(px,py)) for px,py in eff_quad)
+                if fits_patch:
+                    import scan_blend
+                    stream=scan_blend.composite_text(stream,orig_crop,origin.box,rows,family,size,color,block.leading,top,align,
+                                                     origin.ink_offset if (origin.cell is None and not alignment) else 0.,
+                                                     eff_angle if tilted else 0.,eff_quad if tilted else (),styles,latin)
+                    blended_visual=True
+            page.insert_image(origin.box,stream=stream,keep_proportion=False)
+            if report is not None:report.update(repair=patch[1]+(' · 质感融合' if blended_visual else ''))
         else:repair(page,origin.box,background)
     palette=rich.Painter(text,marks,family)
-    def paint(p,lines,x,y,align='left',width=None):
+    def paint(p,lines,x,y,align='left',width=None,ang=0.,invisible=False):
+        rad=math.radians(ang) if abs(ang)>=1.8 else 0.
+        ux,uy=(math.cos(rad),math.sin(rad)) if abs(ang)>=1.8 else (1.,0.)
+        vx,vy=(-uy,ux) if abs(ang)>=1.8 else (0.,1.)
         for i,line in enumerate(lines):
             if not line.strip():
                 list(palette.parts(line));continue
             shift=0
+            span_w=width or (rot_w if abs(ang)>=1.8 else r.width)
             if align!='left':
-                space=max(0,(width or r.width)-font(family).text_length(line,fontsize=size))
+                space=max(0,span_w-font(family).text_length(line,fontsize=size))
                 shift=space/2 if align=='center' else space
             length=font(family).text_length(line,fontsize=size)
             if origin.kind=='ocr' and origin.cell is None and not alignment:
-                shift=max(0,min(origin.ink_offset,r.width-length))
-            palette.draw(p,line,x+shift,y+i*size*block.leading,size,color,resource if p is page else None)
+                shift=max(0,min(origin.ink_offset,span_w-length))
+            dy_line=i*size*block.leading
+            lx=x+shift*ux+dy_line*vx
+            ly=y+shift*uy+dy_line*vy
+            palette.draw(p,line,lx,ly,size,color,resource if p is page else None,angle=ang,invisible=invisible)
             used_fonts=palette.fonts
             if report is not None:report['font']=next(iter(used_fonts)) if len(used_fonts)==1 else '原字形 + 缺字补齐'
-    if latin:
+    if tilted:
+        tl=eff_quad[0]
+        rad=math.radians(eff_angle)
+        ux,uy=math.cos(rad),math.sin(rad)
+        vx,vy=-uy,ux
+        if latin:
+            shift=max(0,min(origin.ink_offset,rot_w-font(family).text_length(text,fontsize=size)))
+            pt=pdf.Point(tl[0]+shift*ux+top*vx,tl[1]+shift*uy+top*vy)
+            page.insert_text(pt,text,fontsize=size,fontfile=fontpath(family),fontname=ALIAS+str(list(FONTS).index(family)),
+                             color=rgb(color),render_mode=3 if blended_visual else 0,
+                             morph=(pt,pdf.Matrix(aspect,1)*pdf.Matrix(-eff_angle)))
+        else:
+            paint(page,rows,tl[0]+top*vx,tl[1]+top*vy,align,rot_w,ang=eff_angle,invisible=blended_visual)
+    elif latin:
         pt=pdf.Point(r.x0+max(0,min(origin.ink_offset,r.width-font(family).text_length(text,fontsize=size))),r.y0+top)
         page.insert_text(pt,text,fontsize=size,fontfile=fontpath(family),fontname=ALIAS+str(list(FONTS).index(family)),
-                         color=rgb(color),morph=(pt,pdf.Matrix(aspect,1)))
-    else:paint(page,rows,r.x0,r.y0+top,align)
+                         color=rgb(color),render_mode=3 if blended_visual else 0,morph=(pt,pdf.Matrix(aspect,1)))
+    else:paint(page,rows,r.x0,r.y0+top,align,invisible=blended_visual)
     count=0
     if extra:
         width,height=page.rect.width,page.rect.height

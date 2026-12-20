@@ -44,9 +44,14 @@ class Painter:
             end=idx+sum(1 for _ in items)
             yield line[idx:end],bold,c
             idx=end
-    def draw(self,p,line,x,y,size,color,resource=None):
-        from engine import FONTS,font,fontpath,ALIAS,rgb,faces
+    def draw(self,p,line,x,y,size,color,resource=None,angle=0.,invisible=False):
+        import math
+        from engine import FONTS,font,fontpath,ALIAS,rgb,faces,pdf
         family=self.family
+        tilted=abs(angle)>=1.8
+        rad=math.radians(angle) if tilted else 0.
+        ux,uy=(math.cos(rad),math.sin(rad)) if tilted else (1.,0.)
+        rot=pdf.Matrix(-angle) if tilted else None
         for run,bold,override in self.parts(line):
             ink=color if override is None else override
             face=family
@@ -54,14 +59,18 @@ class Painter:
                 candidate=family+(' Bold' if family.isascii() else ' 粗体')
                 if candidate in FONTS and abs(font(candidate).text_length(run,fontsize=size)-font(family).text_length(run,fontsize=size))<.2:
                     face=candidate
-            for reuse,part in faces.runs(resource if not bold else None,run,font(face),size):
+            for reuse,part in faces.runs(resource if (not bold and not tilted and not invisible) else None,run,font(face),size):
                 advance=font(face).text_length(part,fontsize=size)
                 if reuse and faces.draw_exact(p,resource,part,x,y,size,ink,advance):
                     self.fonts.add('PDF 原字形')
                 elif part:
                     self.fonts.add('本机字体')
                     synthetic=bold and face==family and 'Bold' not in face and '粗体' not in face
-                    p.insert_text((x,y),part,fontsize=size,fontfile=fontpath(face),
+                    pt=pdf.Point(x,y)
+                    kw={'morph':(pt,rot)} if tilted else {}
+                    mode=3 if invisible else (2 if synthetic else 0)
+                    p.insert_text(pt,part,fontsize=size,fontfile=fontpath(face),
                                   fontname=ALIAS+str(list(FONTS).index(face)),color=rgb(ink),fill=rgb(ink),
-                                  render_mode=2 if synthetic else 0,border_width=.032)
-                x+=advance
+                                  render_mode=mode,border_width=.032,**kw)
+                x+=advance*ux
+                y+=advance*uy

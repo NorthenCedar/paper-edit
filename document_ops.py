@@ -32,6 +32,53 @@ def page_edit(raw,i,action,target=None):
         d[dest].get_pixmap(matrix=pdf.Matrix(.12,.12))
         return d.tobytes(),dest
 
+def rotate_pages(raw,indices,delta=90):
+    idxs=sorted({i for i in indices if i>=0})
+    if not idxs:return raw,0
+    with pdf.open(stream=raw,filetype='pdf') as d:
+        n=len(d)
+        for i in idxs:
+            if 0<=i<n:
+                p=d[i]
+                p.set_rotation((p.rotation+delta)%360)
+                p.remove_rotation()
+        return d.tobytes(),min(idxs[0],n-1)
+
+def delete_pages(raw,indices):
+    idxs=sorted({i for i in indices if i>=0})
+    with pdf.open(stream=raw,filetype='pdf') as d:
+        n=len(d)
+        valid=[i for i in idxs if 0<=i<n]
+        if not valid:return raw,0
+        if len(valid)>=n:raise ValueError('至少保留一页。')
+        for i in reversed(valid):
+            d.delete_page(i)
+        dest=min(valid[0],len(d)-1)
+        return d.tobytes(),dest
+
+def extract_pages(raw,indices,dest):
+    idxs=sorted({i for i in indices if i>=0})
+    with pdf.open(stream=raw,filetype='pdf') as src:
+        valid=[i for i in idxs if 0<=i<len(src)]
+        if not valid:raise ValueError('没有可提取的页面。')
+        with pdf.open() as out:
+            for i in valid:
+                out.insert_pdf(src,from_page=i,to_page=i)
+            out.save(str(dest),garbage=3,deflate=True)
+
+def export_page_image(raw,index,dest,scale=3.0):
+    with pdf.open(stream=raw,filetype='pdf') as d:
+        if not 0<=index<len(d):raise ValueError('页码无效。')
+        p=d[index]
+        z=min(scale,4200/max(1.,p.rect.width,p.rect.height))
+        px=p.get_pixmap(matrix=pdf.Matrix(z,z),alpha=False,colorspace=pdf.csRGB)
+        im=Image.frombytes('RGB',(px.width,px.height),px.samples)
+        ext=str(dest).lower()
+        if ext.endswith(('.jpg','.jpeg')):
+            im.save(str(dest),format='JPEG',quality=94,subsampling=0)
+        else:
+            im.save(str(dest),format='PNG')
+
 def picture(path):
     with Image.open(path) as image:
         if image.width*image.height>60000000:raise ValueError('图片过大，请缩小后再试。')
@@ -96,9 +143,19 @@ def locate(page,query,case=False,visual=None):
                     l=max(0,m.start()-offset);right=min(len(t),m.end()-offset)
                     if right<=l:continue
                     face=font(b.family)
-                    z=r.width/max(.01,face.text_length(t,fontsize=1))
-                    boxes.append(pdf.Rect(r.x0+face.text_length(t[:l],fontsize=1)*z,r.y0,
-                                          r.x0+face.text_length(t[:right],fontsize=1)*z,r.y1))
+                    total_w=max(.01,face.text_length(t,fontsize=1))
+                    if abs(getattr(b,'angle',0.))>=1.8 and len(getattr(b,'quad',()))==4 and not b.members:
+                        t0=face.text_length(t[:l],fontsize=1)/total_w
+                        t1=face.text_length(t[:right],fontsize=1)/total_w
+                        tl,tr,br,bl=b.quad
+                        lerp=lambda p,q,s:(p[0]+(q[0]-p[0])*s,p[1]+(q[1]-p[1])*s)
+                        pts=(lerp(tl,tr,t0),lerp(tl,tr,t1),lerp(bl,br,t1),lerp(bl,br,t0))
+                        boxes.append(pdf.Rect(min(p[0] for p in pts),min(p[1] for p in pts),
+                                              max(p[0] for p in pts),max(p[1] for p in pts)))
+                    else:
+                        z=r.width/total_w
+                        boxes.append(pdf.Rect(r.x0+face.text_length(t[:l],fontsize=1)*z,r.y0,
+                                              r.x0+face.text_length(t[:right],fontsize=1)*z,r.y1))
                 hits.append(Hit(page.number,b,m.start(),m.end(),boxes))
     return hits
 

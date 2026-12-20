@@ -46,6 +46,7 @@ def group(blocks,page=None):
             if size<1 or not .94*size<dy<(2.17 if scan else 1.92)*size:continue
             color_error=max(abs(((a.color>>s)&255)-((b.color>>s)&255)) for s in (16,8,0))
             if (a.kind!=b.kind or a.family!=b.family or abs(size-b.size)>max(.35,(.09 if scan else .04)*size)
+                    or abs(getattr(a,'angle',0.))>=1.8 or abs(getattr(b,'angle',0.))>=1.8
                     or color_error>(12 if scan else 0) or LIST.match(b.text)):continue
             dx=abs(a.box.x0-b.box.x0)
             if dx>size*.65 or min(a.box.width,b.box.width)<size*.92:continue

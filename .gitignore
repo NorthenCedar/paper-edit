@@ -12,6 +12,8 @@ tmp/
 versions/
 work/
 recovery/
+stamps/
+recent.json
 *.lnk
 *.log
 

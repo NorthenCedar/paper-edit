@@ -87,7 +87,15 @@ def narrow(page,b,start,end):
     face=font(b.family)
     widths=np.cumsum([0]+[face.text_length(c,fontsize=1) for c in b.text])
     if widths[-1]<=0:return None
-    arr,z,ox,_=render(page,5,b.box)
+    arr,z,ox,oy=render(page,5,b.box)
+    tilted=abs(getattr(b,'angle',0.))>=1.8 and len(getattr(b,'quad',()))==4
+    if tilted:
+        import math
+        from engine import deskew_crop
+        qpx=np.array([(px*z-ox,py*z-oy) for px,py in b.quad],dtype=np.float32)
+        rot_w=max(8.,(math.hypot(*(qpx[1]-qpx[0]))+math.hypot(*(qpx[2]-qpx[3])))*.5)
+        rot_h=max(8.,(math.hypot(*(qpx[3]-qpx[0]))+math.hypot(*(qpx[2]-qpx[1])))*.5)
+        arr=deskew_crop(arr,qpx,rot_w,rot_h)
     mask,_=ink_mask(arr)
     w=arr.shape[1]
     if min(mask.shape)<8:return None
@@ -98,6 +106,15 @@ def narrow(page,b,start,end):
         return boundary(mask,target,.24*b.size*z)
     left,right=cut(start),cut(end)
     if left is None or right is None or left>=right:return None
+    if tilted:
+        t0,t1=left/max(1.,w),right/max(1.,w)
+        tl,tr,br,bl=b.quad
+        lerp=lambda p,q,t:(float(p[0]+(q[0]-p[0])*t),float(p[1]+(q[1]-p[1])*t))
+        sub_q=(lerp(tl,tr,t0),lerp(tl,tr,t1),lerp(bl,br,t1),lerp(bl,br,t0))
+        xs=[p[0] for p in sub_q]; ys=[p[1] for p in sub_q]
+        r=pdf.Rect(min(xs),min(ys),max(xs),max(ys))&page.rect
+        if r.width<2 or r.height<2:return None
+        return replace(b,box=r,areas=(r,),text=b.text[start:end],members=(),quad=sub_q,ink_offset=0.)
     r=pdf.Rect(b.box)
     if start:r.x0=(ox+left)/z
     if end<len(b.text):r.x1=(ox+right)/z
@@ -126,13 +143,22 @@ def segments(page,b,changes,repl,lines):
         yield from row_segments(page,b,[(h.start,h.end,repl) for h in changes])
 
 def row_segments(page,b,edits):
+    import math
     changed=b.text
     for l,r,part in reversed(edits):changed=changed[:l]+part+changed[r:]
     if changed==b.text:return
     regions=[]
     for l,r,part in edits:
         piece=narrow(page,b,l,r)
-        if piece is None or font(b.family).text_length(part,fontsize=b.size)>piece.box.width*1.10:
+        if piece is None:
+            yield b,changed
+            return
+        if abs(getattr(piece,'angle',0.))>=1.8 and len(getattr(piece,'quad',()))==4:
+            tl,tr,br,bl=piece.quad
+            span_w=(math.hypot(tr[0]-tl[0],tr[1]-tl[1])+math.hypot(br[0]-bl[0],br[1]-bl[1]))*.5
+        else:
+            span_w=piece.box.width
+        if font(b.family).text_length(part,fontsize=b.size)>span_w*1.10:
             yield b,changed
             return
         regions.append((piece,part))
@@ -154,8 +180,20 @@ def latin_style(page,b,part):
     """Estimate the em from actual Latin cap height, independent of OCR padding."""
     if not (part and part.isascii() and b.text.isascii() and b.family.isascii() and
             any(c.isalpha() for c in b.text) and any(c.isalpha() for c in part)):return None
-    from engine import specimen_font
-    arr,z,_,oy=render(page,4,b.box)
+    from engine import specimen_font,deskew_crop
+    import math
+    arr,z,ox,oy=render(page,4,b.box)
+    tilted=abs(getattr(b,'angle',0.))>=1.8 and len(getattr(b,'quad',()))==4
+    if tilted:
+        qpx=np.array([(px*z-ox,py*z-oy) for px,py in b.quad],dtype=np.float32)
+        rot_w=max(8.,(math.hypot(*(qpx[1]-qpx[0]))+math.hypot(*(qpx[2]-qpx[3])))*.5)
+        rot_h=max(8.,(math.hypot(*(qpx[3]-qpx[0]))+math.hypot(*(qpx[2]-qpx[1])))*.5)
+        arr=deskew_crop(arr,qpx,rot_w,rot_h)
+        span_w,span_h=rot_w/z,rot_h/z
+        origin_y=0.
+    else:
+        span_w,span_h=b.box.width,b.box.height
+        origin_y=oy/z-b.box.y0
     mask,_=ink_mask(arr)
     ys=np.where(mask>0)[0]
     if len(ys)<40 or len(ys)>.47*mask.size:return None
@@ -164,9 +202,9 @@ def latin_style(page,b,part):
     _,a,_,d=face.getbbox(b.text,anchor='ls')
     em=(bot+1-top)*48/(z*max(1,d-a))
     if not .9*b.size<=em<=1.34*b.size:return None
-    base=(oy+top)/z-b.box.y0-em*a/48
+    base=origin_y+top/z-em*a/48
     _,up,_,down=face.getbbox(part,anchor='ls')
-    if base+up*em/48<-.35 or base+down*em/48>b.box.height+.35:return None
+    if base+up*em/48<-.35 or base+down*em/48>span_h+.35:return None
     width=font(b.family).text_length(part,fontsize=em)
-    if width>b.box.width*1.21 or width<=0:return None
-    return float(em),float(base),min(1.,float(b.box.width/width))
+    if width>span_w*1.21 or width<=0:return None
+    return float(em),float(base),min(1.,float(span_w/width))
