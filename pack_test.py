@@ -89,6 +89,24 @@ def check():
         export(raw,w.src,'tmp/check-visual.pdf')
         with pdf.open('tmp/check-visual.pdf') as out:
             assert out[0].get_text().count('远方')==2 and out[1].get_text().count('远方')==1
+        from engine import export_image
+        from PIL import Image
+        image=Path('tmp/check-image.png')
+        with pdf.open(ROOT/'练习册.pdf') as doc:
+            doc[1].get_pixmap().save(str(image))
+        w.saved=w.raw
+        w.start(image)
+        assert w.imageSize==(600,780) and '图片' in w.save.text()
+        area=pdf.Rect(40,268,458,401)*(842/780)
+        rows=recognize(*render(w.page,2.2,area),area,True)
+        assert rows and '木桥' in rows[-1].text
+        w.begin(rows[-1])
+        w.inline.insertPlainText('新字')
+        assert w.apply() and '新字' in w.page.get_text()
+        for ext in ('png','webp','jpg'):
+            out=image.with_suffix('.out.'+ext)
+            export_image(w.raw,w.src,out)
+            with Image.open(out) as im:assert im.size==(600,780)
         target.write_text('OK',encoding='utf8')
         return 0
     except Exception:

@@ -1,6 +1,7 @@
 """Run in the project environment. Isolated copies only."""
 from app import *
 import document_ops as ops
+import widget_events
 from PySide6.QtTest import QTest
 from unittest.mock import patch
 import time,faulthandler
@@ -15,7 +16,7 @@ def snap(name):
     pump();w.grab().scaledToWidth(1130,Qt.SmoothTransformation).save('tmp/'+name+'.png')
 def start(name):
     w.saved=w.raw;w.start(name);pump()
-def click(x,y):QTest.mouseClick(w.paper,Qt.LeftButton,pos=QPoint(round(x*w.z),round(y*w.z)));pump()
+def click(x,y):widget_events.mouseClick(w.paper,Qt.LeftButton,pos=QPoint(round(x*w.z),round(y*w.z)));pump()
 def words():return [''.join(p.get_text(sort=True).split()) for p in w.doc]
 def op(k,i,t=None):
     with patch.object(QMessageBox,'question',return_value=QMessageBox.Yes):w.pageAction(k,i,t)
@@ -50,9 +51,9 @@ w.go(2);assert not words()[2]
 a=w.pages.visualItemRect(w.pages.item(0)).center();b=w.pages.visualItemRect(w.pages.item(1)).center()
 assert not w.pages.item(0).isHidden()
 prev=w.raw
-QTest.mousePress(w.pages.viewport(),Qt.LeftButton,pos=a)
-QTest.mouseMove(w.pages.viewport(),b)
-QTest.mouseRelease(w.pages.viewport(),Qt.LeftButton,pos=b)
+widget_events.mousePress(w.pages.viewport(),Qt.LeftButton,pos=a)
+widget_events.mouseMove(w.pages.viewport(),b)
+widget_events.mouseRelease(w.pages.viewport(),Qt.LeftButton,pos=b)
 pump();assert w.raw!=prev and w.index==1
 w.history(-1);assert w.raw==prev;w.go(2);assert not words()[w.index]
 print('page tools OK')
@@ -61,10 +62,10 @@ im=Image.new('RGBA',(200,100),(0,0,0,0))
 ImageDraw.Draw(im).rounded_rectangle((1,1,199,99),radius=30,fill='#287849')
 im.save('tmp/insert7.png')
 w.armPicture('tmp/insert7.png')
-QTest.mousePress(w.paper,Qt.LeftButton,pos=QPoint(125,125))
-QTest.mouseMove(w.paper,QPoint(625,500))
+widget_events.mousePress(w.paper,Qt.LeftButton,pos=QPoint(125,125))
+widget_events.mouseMove(w.paper,QPoint(625,500))
 snap('pic7')
-QTest.mouseRelease(w.paper,Qt.LeftButton,pos=QPoint(625,500));pump()
+widget_events.mouseRelease(w.paper,Qt.LeftButton,pos=QPoint(625,500));pump()
 assert w.mode==6 and w.gesture.obj and len(w.images)==1
 r=w.images[0].box
 print('picture',r)

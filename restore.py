@@ -161,7 +161,16 @@ def smooth_paper(patch,mask):
     design=np.column_stack([np.ones_like(xs),xs,ys])
     obs=patch[ys,xs].astype(float)
     coefs=np.linalg.lstsq(design,obs,rcond=None)[0]
-    if np.percentile(np.abs(design@coefs-obs),94)>5:return None
+    residual=np.abs(design@coefs-obs)
+    if np.percentile(residual,94)>5:
+        # A light scan can have fine paper grain despite a flat local mean.
+        # Require a bright, uniform border and reject broad detail and shadows.
+        border=np.vstack((patch[0],patch[-1],patch[:,0],patch[:,-1]))
+        base=np.median(border,axis=0)
+        if (base.min()<225 or np.percentile(residual,94)>7 or
+                np.percentile(np.max(abs(obs-base),axis=1),99.5)>14):
+            return None
+        return _match_tone_and_grain(patch,np.broadcast_to(base,patch.shape),mask)
     plane=coefs[0]+np.arange(w)[None,:,None]*coefs[1]+np.arange(h)[:,None,None]*coefs[2]
     return np.clip(np.rint(plane),0,255).astype('uint8')
 

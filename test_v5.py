@@ -1,6 +1,7 @@
 """End-to-end editing and fixed-footprint table checks."""
 import time,faulthandler
 from app import *
+import widget_events
 from PySide6.QtTest import QTest
 from unittest.mock import patch
 faulthandler.dump_traceback_later(125,exit=True)
@@ -17,7 +18,7 @@ def idle():
     assert not warnings,warnings
 def at(x,y):return QPoint(round(x*w.z),round(y*w.z))
 def click(x,y):
-    QTest.mouseClick(w.paper,Qt.LeftButton,pos=at(x,y))
+    widget_events.mouseClick(w.paper,Qt.LeftButton,pos=at(x,y))
     idle()
 def grab(name):
     app.processEvents()
@@ -44,9 +45,9 @@ key(Qt.Key_Return)
 assert '白色的\n小桥' in w.box.toPlainText()
 w.focusBtn.click();idle();assert w.side.isVisible()
 w.cancel()
-QTest.mousePress(w.paper,Qt.LeftButton,pos=at(442,452))
-QTest.mouseMove(w.paper,at(78,477))
-QTest.mouseRelease(w.paper,Qt.LeftButton,pos=at(78,477));idle()
+widget_events.mousePress(w.paper,Qt.LeftButton,pos=at(442,452))
+widget_events.mouseMove(w.paper,at(78,477))
+widget_events.mouseRelease(w.paper,Qt.LeftButton,pos=at(78,477));idle()
 print('selected',w.inline.textCursor().selectedText())
 assert w.inline.textCursor().selectedText()=='白色的小桥'
 ev=QInputMethodEvent();ev.setCommitString('木桥')

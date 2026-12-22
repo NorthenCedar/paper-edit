@@ -1,5 +1,6 @@
 import faulthandler
 from app import *
+import widget_events
 from PySide6.QtTest import QTest
 faulthandler.dump_traceback_later(100,exit=True)
 app=QApplication([]);app.setStyle('Fusion');app.setStyleSheet(STYLE)
@@ -10,10 +11,10 @@ def start(name):
     w.saved=w.raw;w.start(name);app.processEvents();assert not errors,errors
 def at(x,y):return QPoint(round(x*w.z),round(y*w.z))
 def drag(a,b):
-    QTest.mouseMove(w.paper,at(*a))
-    QTest.mousePress(w.paper,Qt.LeftButton,pos=at(*a))
-    QTest.mouseMove(w.paper,at(*b))
-    QTest.mouseRelease(w.paper,Qt.LeftButton,pos=at(*b))
+    widget_events.mouseMove(w.paper,at(*a),Qt.NoButton)
+    widget_events.mousePress(w.paper,Qt.LeftButton,pos=at(*a))
+    widget_events.mouseMove(w.paper,at(*b))
+    widget_events.mouseRelease(w.paper,Qt.LeftButton,pos=at(*b))
     app.processEvents()
     assert not errors,errors
 def snap(name):

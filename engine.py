@@ -9,6 +9,15 @@ import faces,cells,rich
 
 pdf.TOOLS.set_small_glyph_heights(True)
 ALIAS='Ink'+uuid.uuid4().hex[:10]
+def local_alias(page,suffix):
+    # Reopening a subsetted export in this process can resolve an old Ink name
+    # to a font without a Unicode cmap. Never send fresh text through that subset.
+    names={a[4]:a[3] for a in page.get_fonts()}
+    tag=ALIAS+str(suffix)
+    while tag in names and '+' in names[tag]:
+        tag+='F'
+    return tag
+
 BASE = Path(__file__).resolve().parent
 FONTS = {'微软雅黑':'msyh.ttc','微软雅黑 粗体':'msyhbd.ttc','宋体':'simsun.ttc','黑体':'simhei.ttf',
          '楷体':'simkai.ttf','仿宋':'simfang.ttf','Arial':'arial.ttf','Arial Bold':'arialbd.ttf',
@@ -45,14 +54,14 @@ ALIASES={'msyh':'微软雅黑','microsoftyahei':'微软雅黑','microsoftyaheiui
          'simli':'隶书','helvetica':'Arial','courier':'Courier New','times':'Times New Roman'}
 def guess_font(s):
     n=keyname(s['font'])
-    bold=bool(s['flags']&16) or any(k in n for k in ('bold','粗体','semibold'))
+    bold=rich.weight(s)
     italic=bool(s['flags']&2) or 'italic' in n or 'oblique' in n
     light='light' in n or '细体' in n
     family=re.sub(r'(semibold|bold|italic|oblique|light|粗体|细体)','',n)
     base=ALIASES.get(family) or next((name for name in FONTS if keyname(name)==family),None)
     if not base:
         base='宋体' if ('song' in n or 'sung' in n or '宋' in n) else '楷体' if 'kai' in n else '微软雅黑'
-    if not s['text'].isascii() and base.isascii():
+    if base.isascii() and any('\u3400'<=c<='\u9fff' for c in s['text']):
         base='微软雅黑'
     suffix=(' Bold' if bold else '')+(' Italic' if italic else '') if base.isascii() else ' 粗体' if bold else ' 细体' if light else ''
     return next((v for v in (base+suffix,base+' Bold' if bold else base,base,'微软雅黑') if v in FONTS),'微软雅黑')
@@ -80,13 +89,13 @@ def visual_match(image,text):
         if points is None:return None
         x,y,w,h=cv2.boundingRect(points)
         if min(h,w)<4:return None
-        return cv2.GaussianBlur(cv2.resize(mask[y:y+h,x:x+w],(width,42),interpolation=cv2.INTER_AREA),(5,5),1.1)
+        return cv2.GaussianBlur(cv2.resize(mask[y:y+h,x:x+w],(width,32),interpolation=cv2.INTER_AREA),(5,5),1.0)
     text=text.strip()
     original=text
     if len(text)>22:
         text=text[:16]
         image=image[:,:max(1,round(image.shape[1]*len(text)/len(original)))]
-    width=min(720,max(64,round(image.shape[1]*42/image.shape[0])))
+    width=min(360,max(56,round(image.shape[1]*32/image.shape[0])))
     # Run Otsu on local-backdrop contrast instead of raw gray: immune to gradients/photos
     # while preserving exact stroke thickness (doesn't fatten thin Songti into Heiti).
     _,combined=ink_mask(image)
@@ -139,14 +148,20 @@ class Block:
     styles: tuple=()
     angle: float=0.
     quad: tuple=()
+    region_lines: tuple=()
+    sections: tuple=()
 
 def native(page):
+    from scan_match import layers,stamped
+    scan_layers=layers(page)
     result=[]
+    type3=faces.type3_names(page)
     strokes=set()
     if any(k=='stroke-text' for k,_ in page.get_bboxlog()):
         for tr in page.get_texttrace():
             if tr['type']==1 and abs((tr.get('linewidth') or 0)-.032*tr['size'])<.01:
                 strokes.update((round(pt[0],1),round(pt[1],1)) for _,_,pt,_ in tr['chars'])
+    packed=any(name.startswith('PaperOutline') for name in type3)
     for b in page.get_text('dict',flags=0,sort=True)['blocks']:
         lines=[l for l in b.get('lines',[]) if l['dir'][0]>.99 and l['spans']]
         for item in lines:
@@ -158,10 +173,17 @@ def native(page):
                     x,y=span['origin']
                     span['ink_stroke']=(round(x,1),round(y,1)) in strokes
             # Prefer the regular face as the base when only some words are bold.
-            regular=[s for s in chunks if not s['flags']&16]
+            regular=[s for s in chunks if not rich.weight(s) and not rich.slanted(s) and not s['font'].startswith('Type3')]
             if regular and len(regular)<len(chunks):main=max(regular,key=lambda s:len(s['text']))
             txt='\n'.join(''.join(s['text'] for s in l['spans']) for l in group)
-            if not txt.strip() or not any(s.get('alpha',255) for s in chunks): continue
+            if packed and any(s['font'].startswith('PaperOutline') for s in chunks) and txt.startswith('• '):
+                # MuPDF synthesizes a space after a wide hanging marker.
+                raw=page.get_text('rawdict',flags=0,clip=pdf.Rect(item['bbox'])+(-1,-1,1,1))
+                cs=[c for g in raw['blocks'] for l in g.get('lines',()) for s in l['spans'] for c in s['chars']]
+                if len(cs)>1 and cs[1].get('synthetic'):txt=txt[0]+txt[2:]
+            if not txt.strip():continue
+            hidden=not any(s.get('alpha',255) or s['font'] in type3 for s in chunks)
+            if hidden and not stamped(chunks,scan_layers):continue
             areas=tuple(pdf.Rect(l['bbox']) for l in group)
             box=pdf.Rect(areas[0])
             for a in areas: box|=a
@@ -171,8 +193,18 @@ def native(page):
             lead=1.25
             if len(areas)>1:
                 lead=max(1.0,(areas[-1].y0-areas[0].y0)/max(1,size)/(len(areas)-1))
-            result.append(Block(box,txt,size,guess_font(main),main['color'],'text',
-                                chunks[0]['origin'][1]-box.y0,1,areas,lead,main['font'],styles=rich.collect(chunks,main)))
+            ink_color=main['color']
+            if (hidden or main['font'].startswith('Type3')) and ink_color==0 and box.width>=4 and box.height>=4:
+                try:
+                    crop=render(page,min(3.,max(1.5,24./max(4.,box.height))),box)[0]
+                    if min(crop.shape[:2])>=4:
+                        m_t3,d_t3=ink_mask(crop)
+                        c_t3=sample_ink_color(crop,m_t3,d_t3)
+                        ink_color=int(c_t3[0]*65536+c_t3[1]*256+c_t3[2])
+                except Exception:
+                    pass
+            result.append(Block(box,txt,size,guess_font(main),ink_color,'text',
+                                chunks[0]['origin'][1]-box.y0,1,areas,lead,('PaperScan:' if hidden else '')+main['font'],styles=rich.collect(chunks,main)))
     # A PDF may have separate drawing commands for the replaced substring.
     joined=[]
     for item in result:
@@ -184,7 +216,9 @@ def native(page):
             prev.text+=item.text
             prev.areas=(pdf.Rect(prev.box),)
         else:joined.append(item)
-    return joined
+    faces.recover_unmapped(page,joined)
+    import decorations
+    return decorations.collect(page,faces.join_symbol_runs(joined))
 
 def render(page,scale,rect=None):
     r=page.rect if rect is None else rect
@@ -192,23 +226,26 @@ def render(page,scale,rect=None):
     pix=page.get_pixmap(matrix=pdf.Matrix(scale,scale),clip=r,alpha=False,colorspace=pdf.csRGB,annots=False)
     return np.frombuffer(pix.samples,np.uint8).reshape(pix.height,pix.width,3).copy(),scale,pix.x,pix.y
 
-def bitmap(path):
+def bitmap(path,transparent=False):
     with Image.open(path) as im:
         if im.width*im.height>60000000: raise ValueError('图片过大，请先缩小至 6000 万像素以内。')
         im=ImageOps.exif_transpose(im).convert('RGBA')
-        out=Image.new('RGB',im.size,'white')
-        out.paste(im,mask=im.getchannel('A'))
+        if transparent and im.getchannel('A').getextrema()[0]<255:out=im
+        else:
+            out=Image.new('RGB',im.size,'white')
+            out.paste(im,mask=im.getchannel('A'))
         f=io.BytesIO()
         out.save(f,format='PNG')
         return f.getvalue(),out.width,out.height
 
 def load(path):
     if Path(path).suffix.lower()!='.pdf':
-        data,w,h=bitmap(path)
+        data,w,h=bitmap(path,transparent=True)
         d=pdf.open()
         k=842/max(w,h)
         p=d.new_page(width=w*k,height=h*k)
-        p.insert_image(p.rect,stream=data)
+        p.insert_image(p.rect,stream=data,keep_proportion=False)
+        d.xref_set_key(p.xref,'PaperEditImageSize',pdf.get_pdf_str(f'{w} {h}'))
     else:
         d=pdf.open(stream=Path(path).read_bytes(),filetype='pdf')
         if d.needs_pass or not d.permissions & pdf.PDF_PERM_MODIFY:
@@ -218,12 +255,28 @@ def load(path):
         if not d.page_count: raise ValueError('文档没有页面。')
         for p in d:
             if p.rotation: p.remove_rotation()
+            faces.upgrade_legacy_stamps(p)
     return d.tobytes()
 
 @functools.lru_cache(1)
 def model():
     from rapidocr_onnxruntime import RapidOCR
-    return RapidOCR(intra_op_num_threads=4,inter_op_num_threads=1)
+    threads=min(6,max(2,(os.cpu_count() or 4)//2))
+    return RapidOCR(intra_op_num_threads=threads,inter_op_num_threads=1)
+
+_prewarm_started=False
+def prewarm_ocr():
+    """Warm up RapidOCR ONNX sessions on a background daemon thread so first click is instant."""
+    global _prewarm_started
+    if _prewarm_started:return
+    _prewarm_started=True
+    def _work():
+        try:
+            with _reader_lock:
+                model()
+        except Exception:
+            pass
+    threading.Thread(target=_work,name='ocr-prewarm',daemon=True).start()
 
 def ink_mask(arr):
     """Extract foreground text strokes robustly over textured, gradient, or mixed backgrounds."""
@@ -287,13 +340,21 @@ def polygon_geometry(pts):
     if v01[0]*v03[1]-v01[1]*v03[0]<0:
         p=np.array([p[3],p[2],p[1],p[0]],dtype=np.float32)
     top_v=p[1]-p[0]; bot_v=p[2]-p[3]
-    avg_v=(top_v+bot_v)*.5
-    angle=math.degrees(math.atan2(float(avg_v[1]),float(avg_v[0])))
-    if angle>90:angle-=180
-    elif angle<=-90:angle+=180
+    top_ang=math.degrees(math.atan2(float(top_v[1]),float(top_v[0])))
+    bot_ang=math.degrees(math.atan2(float(bot_v[1]),float(bot_v[0])))
+    def _wrap_deg(a):
+        return a-180 if a>90 else (a+180 if a<=-90 else a)
+    top_ang=_wrap_deg(top_ang); bot_ang=_wrap_deg(bot_ang)
+    if abs(top_ang-bot_ang)>2.5:
+        # Trapezoidal box caused by tall leading capital (e.g. 'Proton'): trust the flatter baseline edge.
+        angle=bot_ang if abs(bot_ang)<=abs(top_ang) else top_ang
+    else:
+        avg_v=(top_v+bot_v)*.5
+        angle=_wrap_deg(math.degrees(math.atan2(float(avg_v[1]),float(avg_v[0]))))
     rot_w=max(2.,float((np.hypot(*top_v)+np.hypot(*bot_v))*.5))
     rot_h=max(2.,float((np.hypot(*(p[3]-p[0]))+np.hypot(*(p[2]-p[1])))*.5))
-    if abs(angle)<1.8 or abs(angle)>65.:
+    min_tilt=4.2 if (rot_w/max(1.,rot_h))<5.0 else 1.8
+    if abs(angle)<min_tilt or abs(angle)>65.:
         angle=0.
     return p,angle,rot_w,rot_h
 
@@ -344,6 +405,38 @@ def stroke_bounds(image,a,b,c,d):
         left=min(left,x+l-margin);right=max(right,x+l+sw+margin)
         top=min(top,y+t-margin);bottom=max(bottom,y+t+sh+margin)
     return max(l,min(left,a-1)),max(t,min(top,b-1)),min(r,max(right,c+1)),min(u,max(bottom,d+margin))
+
+def _scan_ending(image,a,b,c,d,text):
+    """Recover a detached, hollow Chinese full stop missed by a row detector."""
+    import cv2
+    h=d-b
+    if (h<15 or h>240 or c-a<1.7*h or not text
+            or not ('\u3400'<=text[-1]<='\u9fff' or text[-1]=='。')):return c,text
+    left=max(a,c-round(h*1.18))
+    right=min(image.shape[1],c+round(.6*h))
+    if right-left<.8*h:return c,text
+    _,dist=ink_mask(image[b:d,left:right])
+    peak=float(np.percentile(dist,99))
+    if peak<45:return c,text
+    mask=np.uint8(dist>max(24.,.25*peak))
+    n,labels,stats,_=cv2.connectedComponentsWithStats(mask)
+    for idx,(x,y,w,t,area) in enumerate(stats[1:],1):
+        if not (.12*h<=w<=.31*h and .12*h<=t<=.31*h and .72<=w/t<=1.38
+                and .61<=(y+.5*t)/h<=.94 and .23<area/(w*t)<.86):continue
+        if x+left<c-.42*h or x+left>c+.28*h or x+w>=right-left:continue
+        # Require a closed ring, blank space after it and the nearby stroke
+        # of a full-height character. Solid dots, separators and noise stay obstacles.
+        part=np.uint8(labels[y:y+t,x:x+w]==idx)
+        _,_,inner,_=cv2.connectedComponentsWithStats(1-part,connectivity=4)
+        if not any(i>0 and j>0 and i+u<w and j+v<t and count>=max(2,.055*w*t)
+                   for i,j,u,v,count in inner[1:]):continue
+        if mask[:,x:x+w].sum()>area+1 or mask[:,x+w:x+w+max(2,round(.08*h))].any():continue
+        earlier=np.where(mask[:,:x].any(axis=0))[0]
+        if not len(earlier) or not 1<=x-earlier[-1]-1<=.32*h:continue
+        if not mask[:h//2,max(0,x-h):x].any():continue
+        return max(c,min(right,left+x+w+max(1,round(.05*h)))),text if text.endswith('。') else text+'。'
+    return c,text
+
 
 def _merge_focused_row(found):
     """Merge horizontal word fragments on the same row inside a user-selected box."""
@@ -402,11 +495,12 @@ def _merge_focused_row(found):
 import threading
 _reader_lock=threading.Lock()
 
-def recognize(image,z,x,y,limit,focused=False):
+def recognize(image,z,x,y,limit,focused=False,cancelled=lambda:False):
     with _reader_lock:
-        return _recognize_locked(image,z,x,y,limit,focused=focused)
+        if cancelled():return []
+        return _recognize_locked(image,z,x,y,limit,focused=focused,cancelled=cancelled)
 
-def _recognize_locked(image,z,x,y,limit,focused=False):
+def _recognize_locked(image,z,x,y,limit,focused=False,cancelled=lambda:False):
     import cv2
     ocr=model()
     pad=0
@@ -414,7 +508,9 @@ def _recognize_locked(image,z,x,y,limit,focused=False):
     if focused and min(image.shape[:2])>=8:
         pad=max(16,min(36,round(min(image.shape[:2])*.32)))
         work=cv2.copyMakeBorder(image,pad,pad,pad,pad,cv2.BORDER_REPLICATE)
+    if cancelled():return []
     found,_=ocr(work[:,:,::-1].copy())
+    if cancelled():return []
     # Retry with contrast normalization & looser detection on difficult handwritten / low-contrast boxes.
     if focused and (not found or max(float(s) for _,_,s in found)<0.65):
         enh=enhance_contrast(work)
@@ -424,6 +520,7 @@ def _recognize_locked(image,z,x,y,limit,focused=False):
             alt,_=ocr(enh[:,:,::-1].copy())
         if alt and (not found or max(float(s) for _,_,s in alt)>max(float(s) for _,_,s in found)+0.04):
             found=alt
+    if cancelled():return []
     # Final fallback for tight user-selected handwritten/stylized single-line boxes missed by DBNet.
     if focused and not found and min(image.shape[:2])>=8:
         txt,sc=_rec_best(ocr,[image,enhance_contrast(image)],'',0.,min_gain=0.)
@@ -435,6 +532,7 @@ def _recognize_locked(image,z,x,y,limit,focused=False):
     out=[]
     h_img,w_img=image.shape[:2]
     for polygon,txt,score in (found or []):
+        if cancelled():return []
         pts=np.array(polygon,dtype=np.float32)-pad
         pts[:,0]=np.clip(pts[:,0],0,max(0,w_img-1))
         pts[:,1]=np.clip(pts[:,1],0,max(0,h_img-1))
@@ -458,6 +556,7 @@ def _recognize_locked(image,z,x,y,limit,focused=False):
                              base,float(score),ink_offset=offset,angle=round(angle,2),quad=quad_pdf))
         else:
             a,b,c,d=stroke_bounds(image,a,b,c,d)
+            c,txt=_scan_ending(image,a,b,c,d,txt)
             if any(ch in 'gjpqy' for ch in txt):
                 d=min(h_img,d+max(2,round((d-b)*.10)))
             crop=image[b:d,a:c]
@@ -495,9 +594,9 @@ def repair(page,box,mode):
 
 from typeset import break_lines as wrap, choose, localized
 
-def layout(block,text,family,size,flow):
+def layout(block,text,family,size,flow,resource=None):
     r=block.box
-    face=font(family)
+    face=faces.measure_face(font(family),resource)
     if not text.strip(): return [],[],size,0
     if len(text)>60000: raise ValueError('单次修改请控制在 6 万字以内。')
     for ch in set(text)-{'\n',' '}:
@@ -536,6 +635,29 @@ def erase_text(page,block):
         page.add_redact_annot(r,fill=False,cross_out=False)
     page.apply_redactions(images=0,graphics=0,text=0)
 
+def erase_text_clean(page,block):
+    """Erase native text; if visible ink still remains (e.g. vector/XObject/Type3-overlay),
+    fall back to clean local background fill so old glyphs never ghost behind new text."""
+    areas=tuple(a for a in (block.areas or (block.box,)) if a.width>=2 and a.height>=2)
+    before_snaps=[]
+    for a in areas:
+        try:
+            clip=pdf.Rect(a)&page.rect
+            if not clip.is_empty:
+                before_snaps.append((clip,render(page,min(2.5,max(1.2,28./max(4.,clip.height))),clip)[0]))
+        except Exception:
+            pass
+    erase_text(page,block)
+    for clip,b_arr in before_snaps:
+        try:
+            a_arr=render(page,min(2.5,max(1.2,28./max(4.,clip.height))),clip)[0]
+            if a_arr.shape==b_arr.shape:
+                diff=float(np.mean(np.abs(a_arr.astype(np.float32)-b_arr.astype(np.float32))))
+                if diff<0.8 and float(np.ptp(b_arr))>20.:
+                    repair(page,clip,'快速修补')
+        except Exception:
+            pass
+
 def _rotated_quad_for_box(box,angle,quad=()):
     """Compute a centered rotated quad for manual angle adjustment on OCR blocks."""
     rad=math.radians(angle)
@@ -557,10 +679,50 @@ def _rotated_quad_for_box(box,angle,quad=()):
         (cx-hw*ux+hh*vx,cy-hw*uy+hh*vy),
     )
 
-def edit(doc,index,block,text,family,size,color,flow='适应原框',background='快速修补',patch=None,report=None,styles=(),alignment=None,latin=None,angle=None,blend=False):
+def edit(doc,index,block,text,family,size,color,flow='适应原框',background='快速修补',patch=None,report=None,styles=(),alignment=None,latin=None,angle=None,blend=False,custom_box=False,target_box=None,allow_continuation=True,scan_line=False,scan_match=None):
     from dataclasses import replace as dc_replace
+    import decorations
+    if flow=='借用行高':
+        from space_options import borrow_row
+        return borrow_row(doc,index,block,text,family,size,color,styles,alignment,report)
+    if block.sections and flow in ('智能排版','借用留白','适应原框','自动续页') and not (custom_box or alignment or latin):
+        from paragraph_flow import edit_sections
+        result=edit_sections(doc,index,block,text,family,size,color,styles,report,flow)
+        if result is not None:return result
+    if block.region_lines and not latin:
+        from region_edit import keeps_lines,fixed_lines
+        if keeps_lines(block,text,flow,custom_box,alignment,angle):
+            return fixed_lines(doc,index,block,text,family,size,color,flow,background,report,styles,blend,patch,scan_match)
     text,marks=rich.normalize(text,styles)
     page=doc[index];origin=block
+    underline=any(f&rich.UNDERLINE for _,_,f,_ in block.styles)
+    rule_geometry=decorations.geometry(page,block) if underline and block.kind=="text" else []
+    urls=decorations.links(page,block) if block.kind=='text' else []
+    outline=None
+    if (block.kind=='text' and block.source.startswith(('Type3 (','PaperOutline')) and family==block.family
+            and not block.region_lines and not block.cell and text.strip() and not latin):
+        from outline_font import lookup
+        try:outline=lookup(page,block)
+        except (ValueError,RuntimeError,IndexError,OverflowError,KeyError):pass
+    if (not outline and not underline and not urls and block.kind=='text' and block.cell is None and not custom_box and not alignment
+            and not latin and family==block.family and abs(size-block.size)<.051 and color==block.color
+            and flow in ('智能排版','适应原框','固定字号') and text.strip()):
+        from native_spans import local_edit
+        if local_edit(page,block,text,marks,report):return block.size,0
+        # Earlier versions drew native text over a rectangular repair image.
+        # Check the actual pixels in the new advance, not the bounds of that image.
+        if (flow=='智能排版' and not block.members and not block.styles and not marks
+                and text.startswith(block.text) and text!=block.text and '\n' not in text
+                and any(pdf.Rect(im['bbox']).intersects(block.box) for im in page.get_image_info())):
+            import line_tail
+            try:
+                rect,stops=line_tail.append(page,block,text,block.text,(),background)
+            except OverflowError:pass
+            else:
+                if report is not None:
+                    report.update(reason='保留原行并向右延伸',box=rect,rows=1,size=block.size,align='left',
+                                  preserved_members=((0,text,rect),),tail_rows={0:stops})
+                return block.size,0
     align='left';why='原框'
     eff_angle=float(origin.angle if angle is None else angle)
     eff_quad=origin.quad
@@ -582,30 +744,81 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
         work_block=block
     resource=None
     if origin.kind=='text' and origin.family==family and text.strip():
-        try:resource=faces.original_codes(page,origin)
+        try:resource=outline or faces.original_codes(page,origin)
         except (ValueError,RuntimeError,ZeroDivisionError):pass
+    requested_ink=color
+    original_face=family==origin.family
+    if outline and family==origin.family:
+        from outline_font import fallback
+        family=fallback(outline,family)
+    elif resource and family==origin.family and 'inter-' in origin.source.lower() and not family.isascii():
+        family='Arial Bold' if 'bold' in origin.source.lower() else 'Arial'
+    planned=None
+    if outline and color==origin.color and hasattr(outline,'ink'):
+        color=sum(round(v*255) << shift for v,shift in zip(outline.ink,(16,8,0)))
+    if target_box is not None:
+        if tilted or origin.cell is not None:raise ValueError('旋转文字或表格内的文字暂不支持自由移动。')
+        block=dc_replace(origin,box=pdf.Rect(target_box))
+        blend=False
     if latin:
         size,top,aspect=latin
         rows,extra=[text],[]
-        if any(not font(family).has_glyph(ord(c),fallback=0) for c in text):
+        mface=faces.measure_face(font(family),resource)
+        if any(not mface.has_glyph(ord(c),fallback=0) for c in text):
             raise ValueError('字体缺字，请手动选择字体。')
     elif tilted:
-        rows,extra,size,top=layout(work_block,text,family,size,'适应原框' if flow=='智能排版' else flow)
+        rows,extra,size,top=layout(work_block,text,family,size,'适应原框' if flow=='智能排版' else flow,resource=resource)
         why='倾斜原位'
     elif origin.cell is not None:
         block,rows,extra,size,top,align,why=cells.layout_cell(origin,text,family,size,flow)
+    elif scan_line and flow=='智能排版' and abs(size-origin.size)<.051:
+        import flow_edit
+        from scan_flow import redraw
+        frame,rows,top,planned=redraw(page,origin,text,font(family),size)
+        block=dc_replace(origin,box=frame)
+        why='原字号自动换行' if len(rows)>1 else '横向留白'
+        extra=[]
+        if report is not None:report.update(preserved_members=planned,scan_wrap=True)
+    elif flow=='借用留白':
+        if origin.kind!='text' or custom_box or urls or origin.region_lines:
+            raise ValueError('请对普通正文段落使用借用留白。')
+        import flow_edit
+        from space_options import borrow
+        frame,rows,top,planned=borrow(page,origin,text,faces.measure_face(font(family),resource),size,alignment)
+        block=dc_replace(origin,box=frame)
+        extra=[]
+        why='借用留白 · 原字号'
+        if report is not None:report['preserved_members']=planned
+    elif flow=='智能排版' and (target_box is not None or outline or
+            (origin.kind=='text' and not origin.region_lines and not custom_box and
+             (origin.members or urls or underline or (not allow_continuation and not alignment and
+              ('\n' in text or len(text)>len(origin.text)))))):
+        import flow_edit
+        frame,rows,top,planned=flow_edit.layout(page,origin,text,faces.measure_face(font(family),resource),
+                                               size,target_box,alignment,report)
+        block=dc_replace(origin,box=frame)
+        extra=[]
+        why='自定义框' if target_box is not None else '段内换行'
+        if report is not None:report['preserved_members']=planned
     elif flow=='智能排版':
-        small=None if styles or alignment else localized(page,block,text,family,size,color)
+        small=None if styles or alignment or custom_box or resource and family!=origin.family else localized(page,block,text,family,size,color)
         if small:
             block,text=small
             size=block.size
             rows,extra,top=[text],[],block.baseline
             why='仅改动差异文字'
         else:
-            block,rows,extra,size,top,align,why=choose(page,block,text,family,size)
+            block,rows,extra,size,top,align,why=choose(page,block,text,family,size,resource=resource,custom_box=custom_box)
     else:
-        rows,extra,size,top=layout(block,text,family,size,flow)
-    if not latin and origin.kind=='ocr' and not origin.cell and origin.baseline and len(rows)==1:
+        rows,extra,size,top=layout(block,text,family,size,flow,resource=resource)
+    if urls and extra:raise OverflowError('为保留链接范围，链接文字请使用适应原框。')
+    if urls and planned is None and len(rows)==1:
+        import flow_edit
+        planned=flow_edit.map_rows(text,rows,pdf.Rect(block.box),top,size,block.leading,align,
+                                   faces.measure_face(font(family),resource))
+    if extra and not allow_continuation:
+        raise OverflowError('当前页空间不足，请拉宽或移动文本框，或选择「适应原框」「自动续页」。')
+    if planned is None and not latin and origin.kind=='ocr' and not origin.cell and origin.baseline and len(rows)==1:
         box_h=rot_h if tilted else block.box.height
         top=min(box_h-size*.08,max(.72*size,origin.baseline))
     r=pdf.Rect(block.box)
@@ -614,15 +827,45 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
         if origin.cell is not None:
             pad=min(3.,origin.cell.width*.04)
             r=origin.cell+(pad,0,-pad,0)
-        elif origin.kind=='text' and len(origin.areas)==1 and flow=='智能排版' and len(rows)==1:
+        elif planned is None and origin.kind=='text' and len(origin.areas)==1 and flow=='智能排版' and len(rows)==1:
             from document_ops import line_frame
             r=line_frame(page,origin,r)
+    if (planned is None and not extra and not tilted and len(rows)>1 and origin.cell is None
+            and origin.kind in ('text','add') and not origin.region_lines):
+        # Single lines may become paragraphs on typing, without touching a handle.
+        import flow_edit
+        planned=flow_edit.map_rows(text,rows,r,top,size,block.leading,align,
+                                   faces.measure_face(font(family),resource))
+        if report is not None:report['preserved_members']=planned
+    # Keep original PDF operators and pixels for untouched rows, including Type 3 artwork.
+    kept=set()
+    erase_origin=origin
+    if (planned and origin.members and origin.kind=='text' and not origin.region_lines
+            and target_box is None and original_face and abs(size-origin.size)<.051
+            and not alignment and not urls and not underline
+            and requested_ink==origin.color):
+        import paragraph_flow
+        kept,planned,erase_origin=paragraph_flow.keep_rows(origin,planned,marks,top)
+        if report is not None:report['preserved_members']=planned
     if report is not None:report.update(reason=why,align=align,box=r,rows=len(rows),size=size)
     orig_crop=None
-    if block.kind=='ocr' and blend and rows:
-        orig_crop=render(page,min(4.,1600/max(1.,origin.box.width,origin.box.height)),origin.box)[0]
+    want_cutout=(origin.cell is None and not scan_line and target_box is None and block.kind=='ocr' and not tilted and rows and len(rows)==1 and not marks and not latin
+                 and origin.text.strip() and text.strip()!=origin.text.strip()
+                 and abs(size-origin.size)<=max(1.5,origin.size*0.18)
+                 and color==origin.color)
+    if block.kind=='ocr' and (blend or want_cutout) and rows:
+        orig_crop=render(page,min(4.5,1800/max(1.,origin.box.width,origin.box.height)),origin.box)[0]
     blended_visual=False
-    if block.kind=='text':erase_text(page,block if why=='仅改动差异文字' else origin)
+    cutout_used=False
+    if block.kind=='text' and erase_origin is not None:
+        if underline and not getattr(outline,'path_fill',False):
+            if any(a.type[0]==pdf.PDF_ANNOT_REDACT for a in page.annots()):
+                raise ValueError('页面存在未处理的涂黑批注。')
+            decorations.clear_rules(page,origin)
+        if getattr(outline,'path_fill',False):
+            from outline_font import clear_paths
+            clear_paths(page,erase_origin)
+        else:erase_text_clean(page,block if why=='仅改动差异文字' else erase_origin)
     elif block.kind=='ocr':
         if any((origin.box & pdf.Rect(w[:4])).get_area()>0 for w in page.get_text('words')):
             erase_text(page,origin)
@@ -631,7 +874,17 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
                 import restore
                 patch=restore.repair_data(restore.prepare(page,origin,background),background)
             stream=patch[0]
-            if blend and rows and not marks:
+            if want_cutout and orig_crop is not None and not blend:
+                try:
+                    import glyph_cutout
+                    cut_png=glyph_cutout.compose_cutout(orig_crop,stream,origin.text,text,family,color)
+                    if cut_png is not None:
+                        stream=cut_png
+                        blended_visual=True
+                        cutout_used=True
+                except Exception:
+                    pass
+            if not cutout_used and blend and rows and not marks:
                 fits_patch=(not tilted) or all((origin.box+(-1,-1,1,1)).contains(pdf.Point(px,py)) for px,py in eff_quad)
                 if fits_patch:
                     import scan_blend
@@ -640,7 +893,9 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
                                                      eff_angle if tilted else 0.,eff_quad if tilted else (),styles,latin)
                     blended_visual=True
             page.insert_image(origin.box,stream=stream,keep_proportion=False)
-            if report is not None:report.update(repair=patch[1]+(' · 质感融合' if blended_visual else ''))
+            if report is not None:
+                tag=' · 原字迹保留' if cutout_used else (' · 质感融合' if blended_visual else '')
+                report.update(repair=patch[1]+tag)
         else:repair(page,origin.box,background)
     palette=rich.Painter(text,marks,family)
     def paint(p,lines,x,y,align='left',width=None,ang=0.,invisible=False):
@@ -648,20 +903,28 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
         ux,uy=(math.cos(rad),math.sin(rad)) if abs(ang)>=1.8 else (1.,0.)
         vx,vy=(-uy,ux) if abs(ang)>=1.8 else (0.,1.)
         for i,line in enumerate(lines):
-            if not line.strip():
+            if not line.strip() or (p is page and i in kept):
                 list(palette.parts(line));continue
             shift=0
+            mface=faces.measure_face(font(family),resource if p is page else None)
             span_w=width or (rot_w if abs(ang)>=1.8 else r.width)
             if align!='left':
-                space=max(0,span_w-font(family).text_length(line,fontsize=size))
+                space=max(0,span_w-mface.text_length(line,fontsize=size))
                 shift=space/2 if align=='center' else space
-            length=font(family).text_length(line,fontsize=size)
+            length=mface.text_length(line,fontsize=size)
             if origin.kind=='ocr' and origin.cell is None and not alignment:
                 shift=max(0,min(origin.ink_offset,span_w-length))
             dy_line=i*size*block.leading
             lx=x+shift*ux+dy_line*vx
             ly=y+shift*uy+dy_line*vy
-            palette.draw(p,line,lx,ly,size,color,resource if p is page else None,angle=ang,invisible=invisible)
+            if planned is not None and p is page:
+                rect=planned[i][2]
+                lx,ly=rect.x0,rect.y0+top
+            rule=rule_geometry[min(i,len(rule_geometry)-1)] if rule_geometry else None
+            fitted=(scan_match and origin.kind=='ocr' and family==origin.family and color==origin.color
+                    and not invisible and not marks and not ang and p is page
+                    and scan_match.draw(p,origin,line,lx,ly,size,report))
+            palette.draw(p,line,lx,ly,size,color,resource if p is page else None,angle=ang,invisible=invisible or bool(fitted),rule=rule)
             used_fonts=palette.fonts
             if report is not None:report['font']=next(iter(used_fonts)) if len(used_fonts)==1 else '原字形 + 缺字补齐'
     if tilted:
@@ -672,16 +935,19 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
         if latin:
             shift=max(0,min(origin.ink_offset,rot_w-font(family).text_length(text,fontsize=size)))
             pt=pdf.Point(tl[0]+shift*ux+top*vx,tl[1]+shift*uy+top*vy)
-            page.insert_text(pt,text,fontsize=size,fontfile=fontpath(family),fontname=ALIAS+str(list(FONTS).index(family)),
+            page.insert_text(pt,text,fontsize=size,fontfile=fontpath(family),fontname=local_alias(page,list(FONTS).index(family)),
                              color=rgb(color),render_mode=3 if blended_visual else 0,
                              morph=(pt,pdf.Matrix(aspect,1)*pdf.Matrix(-eff_angle)))
         else:
             paint(page,rows,tl[0]+top*vx,tl[1]+top*vy,align,rot_w,ang=eff_angle,invisible=blended_visual)
     elif latin:
         pt=pdf.Point(r.x0+max(0,min(origin.ink_offset,r.width-font(family).text_length(text,fontsize=size))),r.y0+top)
-        page.insert_text(pt,text,fontsize=size,fontfile=fontpath(family),fontname=ALIAS+str(list(FONTS).index(family)),
+        page.insert_text(pt,text,fontsize=size,fontfile=fontpath(family),fontname=local_alias(page,list(FONTS).index(family)),
                          color=rgb(color),render_mode=3 if blended_visual else 0,morph=(pt,pdf.Matrix(aspect,1)))
     else:paint(page,rows,r.x0,r.y0+top,align,invisible=blended_visual)
+    if planned is not None and origin.kind in ('text','add','ocr'):
+        flow_edit.remember(page,origin.box,planned,text,top)
+        if urls:decorations.relink(page,urls,planned,marks,faces.measure_face(font(family),resource),size,top)
     count=0
     if extra:
         width,height=page.rect.width,page.rect.height
@@ -696,9 +962,10 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
             offset+=len(ln)
             if offset<len(text) and text[offset]=='\n':offset+=1
         palette.offset=offset
-        rest=wrap(text[offset:],font(family),size,usable)
+        cont_face=faces.measure_face(font(family),None)
+        rest=wrap(text[offset:],cont_face,size,usable)
         capacity=int((height-margin*2)/(size*block.leading))
-        if not capacity or max(font(family).text_length(t,fontsize=size) for t in rest)>usable+1:
+        if not capacity or max(cont_face.text_length(t,fontsize=size) for t in rest)>usable+1:
             raise ValueError('续页无法容纳当前字号，请缩小字号。')
         for start in range(0,len(rest),capacity):
             count+=1
@@ -713,6 +980,41 @@ def replace_picture(page,box,path):
                               max(1,round(box.height*min(w/box.width,h/box.height)))))
         buf=io.BytesIO(); out.save(buf,format='PNG')
     page.insert_image(box,stream=buf.getvalue(),keep_proportion=False)
+
+def image_size(page):
+    kind,data=page.parent.xref_get_key(page.xref,'PaperEditImageSize')
+    if kind!='string' or not re.fullmatch(r'[0-9]{1,8} [0-9]{1,8}',data):return
+    w,h=map(int,data.split())
+    if not (0<w*h<=60000000):return
+    if (w>h)!=(page.rect.width>page.rect.height):w,h=h,w
+    return w,h
+
+
+def export_image(raw,src,dest):
+    dest=Path(dest).resolve()
+    if src and (Path(src).resolve()==dest or (dest.exists() and os.path.samefile(src,dest))):
+        raise ValueError('请给图片副本换个名字，原图将保持不变。')
+    fmt={'.png':'PNG','.jpg':'JPEG','.jpeg':'JPEG','.webp':'WEBP'}.get(dest.suffix.lower())
+    if not fmt:raise ValueError('请使用 PNG、JPG 或 WebP 格式。')
+    with pdf.open(stream=raw,filetype='pdf') as doc:
+        if len(doc)!=1 or not image_size(doc[0]):raise ValueError('请使用另存 PDF，保留文档的全部页面。')
+        p=doc[0]
+        w,h=image_size(p)
+        alpha=fmt!='JPEG' and any(i[1] for i in p.get_images())
+        px=p.get_pixmap(matrix=pdf.Matrix(w/p.rect.width,h/p.rect.height),alpha=alpha)
+        im=Image.frombytes('RGBa' if alpha else 'RGB',(px.width,px.height),px.samples)
+        if alpha:im=im.convert('RGBA')
+        if im.size!=(w,h):im=im.crop((0,0,w,h))
+    fd,temp=tempfile.mkstemp(suffix=dest.suffix,dir=dest.parent)
+    os.close(fd)
+    try:
+        options={'JPEG':dict(quality=97,subsampling=0),'WEBP':dict(lossless=True)}
+        im.save(temp,format=fmt,**options.get(fmt,{}))
+        with Image.open(temp) as check:check.verify()
+        os.replace(temp,dest)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
 
 def export(raw,src,dest):
     dest=Path(dest).resolve()

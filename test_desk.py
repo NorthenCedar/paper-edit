@@ -1,4 +1,5 @@
 from app import *
+import widget_events
 from PySide6.QtTest import QTest
 from PySide6.QtCore import QPoint
 import time
@@ -19,7 +20,7 @@ assert guess_font(dict(font='FangSong_GB2312',flags=0,text='标准'))=='仿宋'
 assert guess_font(dict(font='SimSun',flags=0,text='标准'))=='宋体'
 assert guess_font(dict(font='MicrosoftYaHei-Bold',flags=16,text='标题'))=='微软雅黑 粗体'
 def click(x,y):
-    QTest.mouseClick(w.paper,Qt.LeftButton,pos=QPoint(round(x*w.z),round(y*w.z)))
+    widget_events.mouseClick(w.paper,Qt.LeftButton,pos=QPoint(round(x*w.z),round(y*w.z)))
     app.processEvents()
 click(113,108)
 assert w.active and w.inline.isVisible()

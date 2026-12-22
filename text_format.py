@@ -1,7 +1,9 @@
 """Character formatting shared by the two editable surfaces."""
 from PySide6.QtGui import QTextCursor,QTextCharFormat,QColor,QFont,QTextFormat
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QColorDialog
+import rich
+import pymupdf as pdf
+from PySide6.QtWidgets import QColorDialog,QLabel
 
 def qtpos(text,n):return len(text[:n].encode('utf-16-le'))//2
 
@@ -13,7 +15,10 @@ def styles(editor):
             frag=it.fragment()
             if frag.isValid():
                 fmt=frag.charFormat();n=len(frag.text())
-                bold=fmt.fontWeight()>=QFont.Bold
+                bold=int(fmt.fontWeight()>=QFont.Bold)
+                if fmt.fontItalic():bold|=rich.ITALIC
+                if fmt.fontUnderline():bold|=rich.UNDERLINE
+                if fmt.fontStrikeOut():bold|=rich.STRIKE
                 color=fmt.foreground().color().rgb()&0xffffff if fmt.hasProperty(QTextFormat.ForegroundBrush) else None
                 if bold or color is not None:result.append((offset,offset+n,bold,color))
                 offset+=n
@@ -32,7 +37,10 @@ def initialize(editor,b):
     for l,r,bold,c in b.styles:
         cur.setPosition(qtpos(b.text,l));cur.setPosition(qtpos(b.text,r),QTextCursor.KeepAnchor)
         fmt=QTextCharFormat()
-        if bold:fmt.setFontWeight(QFont.Bold)
+        if bold&rich.BOLD:fmt.setFontWeight(QFont.Bold)
+        if bold&rich.ITALIC:fmt.setFontItalic(True)
+        if bold&rich.UNDERLINE:fmt.setFontUnderline(True)
+        if bold&rich.STRIKE:fmt.setFontStrikeOut(True)
         if c is not None:fmt.setForeground(QColor(c))
         cur.mergeCharFormat(fmt)
     doc.setUndoRedoEnabled(True)
@@ -52,23 +60,134 @@ class Formats:
         if self.box.hasFocus():return self.box
         if self.inline.hasFocus():return self.inline
         return self.lastSurface
+    def selectedStyle(self,editor,cur,action):
+        def marked(f):
+            if action=='bold':return f.fontWeight()>=QFont.Bold
+            if action=='italic':return f.fontItalic()
+            if action=='underline':return f.fontUnderline()
+            return f.fontStrikeOut()
+        if not cur.hasSelection():return marked(editor.currentCharFormat())
+        l,r=cur.selectionStart(),cur.selectionEnd()
+        block=editor.document().findBlock(l)
+        found=False
+        while block.isValid() and block.position()<r:
+            it=block.begin()
+            while not it.atEnd():
+                frag=it.fragment()
+                if frag.position()<r and frag.position()+frag.length()>l:
+                    if not marked(frag.charFormat()):return False
+                    found=True
+                it+=1
+            block=block.next()
+        return found
+    def updateFormatButtons(self):
+        if not self.active or self.syncing:return
+        editor=self.selectionEditor()
+        for name,button in self.styleButtons.items():
+            button.setChecked(self.selectedStyle(editor,editor.textCursor(),name))
+    def colorDialog(self):
+        """Preview on the PDF copy only. One commit on OK, none on cancel."""
+        if not self.active or getattr(self,'choosingInk',False) or self.pending:return
+        from PySide6.QtCore import QTimer
+        from decorations import ranges
+        editor=self.selectionEditor()
+        cur=editor.textCursor()
+        base=self.color
+        text=self.box.toPlainText()
+        selected=cur.hasSelection()
+        original=styles(self.box)
+        flags=[(0,None)]*len(text)
+        for a,b,f,c in original:flags[a:b]=[(f,c)]*(b-a)
+        # QTextCursor counts UTF-16 units, while engine spans count code points.
+        data=text.encode('utf-16-le')
+        lo,hi=[len(data[:2*n].decode('utf-16-le','ignore')) for n in
+               (cur.selectionStart(),cur.selectionEnd())]
+        start=flags[lo][1] if lo<len(flags) and selected else None
+        dlg=QColorDialog(QColor(base if start is None else start),self)
+        dlg.setOption(QColorDialog.DontUseNativeDialog)
+        dlg.setWindowTitle('选中文字的颜色' if selected else '文字颜色')
+        excerpt=cur.selectedText().replace('\u2029',' ↵ ')
+        caption=QLabel(dlg);caption.setTextFormat(Qt.PlainText)
+        caption.setText(('已选  '+(excerpt if len(excerpt)<=38 else excerpt[:23]+'…'+excerpt[-12:]))
+                        if selected else '预览当前文本框的字色')
+        caption.setWordWrap(True)
+        caption.setStyleSheet('padding:6px;background:#d6eddb;color:#155a33;border-radius:5px')
+        dlg.layout().addWidget(caption)
+        self.captureDraft()
+        self.choosingInk=True
+        self.inkPreview=None
+        visible=self.inline.isVisible()
+        if selected:
+            mark=self.inline.textCursor()
+            mark.setPosition(cur.anchor());mark.setPosition(cur.position(),QTextCursor.KeepAnchor)
+            self.inline.setTextCursor(mark)
+            self.inline.show()
+        self.inline.viewport().update()
+        pulse=QTimer(dlg);pulse.setSingleShot(True)
+        def refresh():
+            if not self.choosingInk or not self.active:return
+            value=dlg.currentColor().rgb()&0xffffff
+            if selected:
+                paint=flags.copy()
+                paint[lo:hi]=[(f,value) for f,c in flags[lo:hi]]
+                self.inkPreview=(base,ranges(paint))
+            else:self.inkPreview=(value,original)
+            self.timer.stop()
+            self.preview()
+            self.inline.viewport().update()
+        pulse.timeout.connect(refresh)
+        def changed(_):
+            if not pulse.isActive():pulse.start(32)
+        dlg.currentColorChanged.connect(changed)
+        # Keep the dialog off the edited line whenever the screen permits.
+        dlg.adjustSize()
+        area=self.screen().availableGeometry()
+        at=self.inline.mapToGlobal(self.inline.cursorRect().center())
+        x=area.left()+12 if at.x()>area.center().x() else area.right()-dlg.width()-12
+        y=max(area.top()+12,min(area.bottom()-dlg.height()-42,at.y()-dlg.height()//2))
+        dlg.move(x,y)
+        accepted=False
+        try:
+            accepted=dlg.exec()
+            value=dlg.selectedColor().rgb()&0xffffff if accepted else None
+        finally:
+            pulse.stop();self.choosingInk=False;self.inkPreview=None;dlg.deleteLater()
+            self.inline.setVisible(visible)
+            self.lastSurface=editor;editor.setTextCursor(cur);editor.setFocus()
+            self.inline.viewport().update()
+        if not self.active:return
+        if accepted:
+            if selected:self.applyStyle('color',value)
+            else:self.setColor(value);self.queue()
+        self.timer.stop()
+        if self.unchanged():
+            self.inline.setRows(self.originalRows)
+            self.liveFrame=pdf.Rect(self.active.box)
+            self.styleInline()
+        self.preview()
+
     def applyStyle(self,action,color=None):
         if not self.active:return
         editor=self.selectionEditor()
         cur=editor.textCursor()
-        if not cur.hasSelection():
-            if action=='color' and color is None:self.colorDialog();return
-            cur.select(QTextCursor.Document)
-            if not cur.hasSelection():return
+        if action=='color' and color is None:
+            self.colorDialog();return
         fmt=QTextCharFormat()
         if action=='color':
-            if color is None:
-                col=QColorDialog.getColor(QColor(self.color),self,'选中文字的颜色')
-                if not col.isValid():return
-                color=col.rgb()&0xffffff
             fmt.setForeground(QColor(color))
-        elif action=='bold':
-            fmt.setFontWeight(QFont.Normal if cur.charFormat().fontWeight()>=QFont.Bold else QFont.Bold)
+        elif action in ('bold','italic','underline','strike'):
+            # Selection direction must not decide whether mixed formatting is set or removed.
+            enabled=not self.selectedStyle(editor,cur,action)
+            if action=='bold':fmt.setFontWeight(QFont.Bold if enabled else QFont.Normal)
+            elif action=='italic':fmt.setFontItalic(enabled)
+            elif action=='underline':fmt.setFontUnderline(enabled)
+            else:fmt.setFontStrikeOut(enabled)
+        if not cur.hasSelection():
+            if action=='clear':editor.setCurrentCharFormat(fmt)
+            else:editor.mergeCurrentCharFormat(fmt)
+            self.lastSurface=editor
+            editor.setFocus();self.updateFormatButtons()
+            return
         self.syncing=True
         try:
             if action=='clear':cur.setCharFormat(fmt)
@@ -78,7 +197,7 @@ class Formats:
         self.lastSurface=editor
         editor.setTextCursor(cur)
         if editor is self.inline:editor.show()
-        editor.setFocus();self.pending='';self.queue()
+        editor.setFocus();self.pending='';self.updateFormatButtons();self.queue()
     def showSample(self,frame=None):
         if not self.active or not self.side.isVisible():return
         # Use the actual rendered page so reflow, glyphs and inpainting match export.
@@ -95,7 +214,7 @@ class Formats:
         self.sample.setPixmap(thumb)
         self.liveCrop=crop
         if self.largeSample.isVisible():self.expandSample()
-        self.sample.setVisible(self.height()>730 and self.inline.isVisible())
+        self.sample.setVisible(self.height()>=810 and self.inline.isVisible() and not self.blurBtn.isChecked())
 
     def expandSample(self):
         if not self.active or not self.sample.isVisible():return

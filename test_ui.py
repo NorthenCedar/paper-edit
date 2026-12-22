@@ -1,6 +1,7 @@
 import os
 import faulthandler,time; faulthandler.dump_traceback_later(180, exit=True)
 from app import *
+import widget_events
 from PySide6.QtTest import QTest
 app=QApplication([]);app.setStyle('Fusion');app.setStyleSheet(STYLE)
 win=Editor()
@@ -15,7 +16,7 @@ def snap(n):
     win.grab().save('tmp/'+n+'.png')
 snap('start')
 print(win.lines[2],win.hit(110,105))
-QTest.mouseClick(win.paper,Qt.LeftButton,pos=QPointF(135,135).toPoint())
+widget_events.mouseClick(win.paper,Qt.LeftButton,pos=QPointF(135,135).toPoint())
 assert win.active
 win.box.setPlainText('周末去看一场晚霞')
 snap('edit')

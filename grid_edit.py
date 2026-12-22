@@ -48,7 +48,7 @@ def axis(edges,at,change):
     return ids,edges[0]+pos*(edges[-1]-edges[0])/pos[-1]
 
 def revise(doc,index,rects,selected,vertical,change,position=None):
-    from engine import native,render,layout,fontpath,FONTS,ALIAS,rgb,faces,font
+    from engine import native,render,layout,fontpath,FONTS,local_alias,rgb,faces,font
     page=doc[index]
     rows,ri,ci=matrix(rects,selected)
     oldx=boundaries(rows[0])
@@ -164,7 +164,7 @@ def revise(doc,index,rects,selected,vertical,change,position=None):
                     rich.Painter(*rich.normalize(b.text,b.styles),b.family).draw(page,b.text,x,y,size,b.color,resources[b.source])
                 elif not faces.draw_exact(page,resources[b.source],b.text,x,y,size,b.color,length*ratio):
                     layout(replace(b,box=dest,baseline=0),b.text,b.family,size,'固定字号')
-                    page.insert_text((x,y),b.text,fontname=ALIAS+str(list(FONTS).index(b.family)),
+                    page.insert_text((x,y),b.text,fontname=local_alias(page,list(FONTS).index(b.family)),
                                      fontfile=fontpath(b.family),fontsize=size,color=rgb(b.color))
     grid=page.new_shape()
     for x in X:grid.draw_line((x,Y[0]),(x,Y[-1]))

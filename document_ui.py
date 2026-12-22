@@ -238,6 +238,7 @@ class Tools:
             p.restore()
 
     def escapeAction(self):
+        if self.cancelRead():return
         if getattr(self,'pickingColor',False):
             self.stopColorPick();self.status.setText('已取消吸色。');return
         if self.pages.origin:

@@ -13,6 +13,18 @@ QFrame#header,QFrame#footer {background:rgba(250,250,247,48);border:none;border-
 QFrame#footer {border:0;border-top:1px solid rgba(80,85,72,34)}
 QFrame#toolbar{background:rgba(250,250,247,64);border:none;border-bottom:1px solid rgba(80,85,72,34)}
 QFrame#side{background:rgba(250,250,247,170);border:0;border-left:1px solid #d8d5ce}
+QDialog, QMessageBox, QInputDialog, QColorDialog {background-color:#f8f8f4;color:#19231c}
+QMessageBox QLabel, QInputDialog QLabel, QColorDialog QLabel {background:transparent;color:#19231c}
+QDialog QLineEdit, QDialog QTextEdit, QDialog QAbstractItemView {background:#fff;color:#19231c;border:1px solid #cdd6cc}
+QDialogButtonBox QPushButton, QMessageBox QPushButton {background:#fff;color:#18231c;border:1px solid #becabe;min-width:62px;padding:6px 12px}
+QDialogButtonBox QPushButton:default, QMessageBox QPushButton:default {background:#266b3b;color:white;border-color:#236136}
+QDialogButtonBox QPushButton:hover, QMessageBox QPushButton:hover {background:#dcf0e1;color:#164b28;border-color:#468356}
+QDialogButtonBox QPushButton:disabled, QMessageBox QPushButton:disabled {background:#eee;color:#717971}
+QMenu {background-color:#faf9f5;color:#1a241e;border:1px solid #cbd4cd;padding:5px}
+QMenu::item {background:transparent;color:#1a241e;padding:6px 23px;border-radius:4px}
+QMenu::item:selected {background:#dcefe0;color:#164c2a}
+QMenu::item:disabled {color:#808880}
+QMenu::separator {height:1px;background:#d6ddd5;margin:4px 7px}
 QLabel{background:transparent}
 QLabel#title{font-weight:700;font-size:21px}
 QLabel#muted {color:#575952;font-size:13px}

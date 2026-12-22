@@ -5,16 +5,18 @@ import pymupdf as pdf
 
 OPEN=set('（【《「『〈〔［“‘([{')
 CLOSE=set('，。、；：！？）》】」』〉〕］…％”’.,;:!?%)]}')
-def break_lines(text,face,size,width):
+def break_lines(text,face,size,width,indent=0.):
     """Keep ASCII words together and avoid orphaned Chinese punctuation."""
-    out=[]
+    out=[]; body_width=width-indent
     for para in text.split('\n'):
-        units=re.findall(r"[a-zA-Z0-9_]+(?:[-'./][a-zA-Z0-9_]+)*|.",para)
+        units=re.findall(r"[a-zA-Z0-9_]+(?:[-’'./][a-zA-Z0-9_]+)*|.",para)
         row=[];total=0
         for word in units:
-            parts=[word] if face.text_length(word,fontsize=size)<=width+.12 else list(word)
+            parts=[word] if face.text_length(word,fontsize=size)<=body_width+.12 else list(word)
             for token in parts:
                 advance=face.text_length(token,fontsize=size)
+                cross=getattr(face,'kern',{}).get((row[-1][0][-1],token[0]),0)*size if row else 0
+                advance+=cross
                 if total+advance>width+.12 and row:
                     tail=[]
                     if token in CLOSE and len(row)>1:
@@ -22,9 +24,12 @@ def break_lines(text,face,size,width):
                     while len(row)>1 and row[-1][0] in OPEN:tail.insert(0,row.pop())
                     if sum(v for _,v in tail)+advance>width+.12:row+=tail;tail=[]
                     out.append(''.join(s for s,_ in row).rstrip())
+                    width=body_width
+                    advance-=cross
                     row=tail;total=sum(v for _,v in tail)
                 row.append((token,advance));total+=advance
         out.append(''.join(s for s,_ in row))
+        width=body_width
     return out
 
 def space(page,b):
@@ -49,6 +54,11 @@ def space(page,b):
     for kind,raw in ink:
         a=pdf.Rect(raw)
         if a.is_empty:continue
+        # CharProcs paint small paths and images within the text box itself.
+        if b.kind=='text' and kind in ('fill-image','fill-path','stroke-path') and (
+                a.width<=1.5*unit and a.height<=1.5*unit and (r+(-.5,-1,.5,1)).contains(a)):
+            import faces
+            if any(faces.glyph_image(c) for c in b.text):continue
         if kind.endswith('text') and any((area&a).get_area()>.40*min(area.get_area(),a.get_area()) for area in b.areas):
             continue
         if a.contains(r):
@@ -74,17 +84,21 @@ def space(page,b):
     if len(b.areas)==1 and r.height>unit*1.6:below=r.y1
     return pdf.Rect(left,r.y0,right,max(r.y1,below)),alignment
 
-def choose(page,b,text,face,size):
-    from engine import layout
+def choose(page,b,text,face,size,resource=None,custom_box=False):
+    from engine import layout, font
+    import faces
     safe,alignment=space(page,b)
+    if custom_box:
+        alignment='left'
+        safe=safe|b.box
     r=b.box
     # Preflight very long input. Avoid 24 redundant wrap passes for obvious overflow.
-    from engine import font
+    mface=faces.measure_face(font(face),resource)
     if len(text)>60000:raise ValueError('单次修改请控制在 6 万字以内。')
     capacity=max(1,int(safe.height/(size*.9*max(1,b.leading*.91)))+1)
-    excessive=len(text)>1200 and font(face).text_length(text,fontsize=.9*size)>safe.width*capacity*1.15
+    excessive=len(text)>1200 and mface.text_length(text,fontsize=.9*size)>safe.width*capacity*1.15
     # Keep original line count for local edits whenever the occupied area fits.
-    candidates=[(r,b.leading,'原框')]
+    candidates=[(r,b.leading,'自定义框' if custom_box else '原框')]
     horizontal=pdf.Rect(safe.x0,r.y0,safe.x1,r.y1)
     if horizontal.width>r.width+.5:candidates.append((horizontal,b.leading,'横向留白'))
     if safe.height>r.height+.5:
@@ -95,12 +109,12 @@ def choose(page,b,text,face,size):
     for frac in (() if excessive else fractions):
         for frame,leading,why in candidates:
             test=replace(b,box=frame,leading=leading)
-            try:rows,extra,sz,top=layout(test,text,face,size*frac,'固定字号')
+            try:rows,extra,sz,top=layout(test,text,face,size*frac,'固定字号',resource=resource)
             except OverflowError:continue
             return test,rows,extra,sz,top,alignment,why
     # Hard floor: keep dense text legible, continue on a separate page.
     test=replace(b,box=safe)
-    rows,extra,sz,top=layout(test,text,face,size,'自动续页')
+    rows,extra,sz,top=layout(test,text,face,size,'自动续页',resource=resource)
     if sz<.89*size:raise OverflowError('当前字号与原框差异过大，请调小字号或选择「适应原框」。')
     return test,rows,extra,sz,top,alignment,'续页' if extra else '原框'
 

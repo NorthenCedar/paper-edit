@@ -3,14 +3,22 @@ from dataclasses import replace
 import re
 import pymupdf as pdf
 
-LIST=re.compile(r'^\s*(?:[●•○◆▪■\-–]\s*|[\d一二三四五六七八九十]{1,3}[、.)）]\s*|[（(]\d+[）)])')
+LIST=re.compile(r'^\s*(?:[●•·○◆▪■\-–]\s*|[\d一二三四五六七八九十]{1,3}[、.)）]\s*|[（(]\d+[）)])')
+
+def list_start(text):
+    t=text.lstrip()
+    if LIST.match(t):return True
+    if not t:return False
+    # A PDF with a broken ToUnicode map may expose its marker as a glyph stamp.
+    import faces
+    return t[0]=='\ufffd' or faces.glyph_image(t[0]) is not None
 
 def separator(left,right):
     if left.endswith(('-', '‐')):return ''
     if left[-1:].isascii() and right[:1].isascii():return ' '
     return ''
 
-def combine(lines):
+def combine(lines,seps=None):
     first=lines[0]
     if len(lines)==1:return first
     union=pdf.Rect(first.box)
@@ -18,7 +26,7 @@ def combine(lines):
     import rich
     for line in lines:
         t=line.text.strip()
-        if text:text+=separator(text,t)
+        if text:text+=separator(text,t) if seps is None else seps[len(members)-1]
         trim=len(line.text)-len(line.text.lstrip())
         styles.extend(rich.shifted(line.styles,len(text)-trim))
         members.append((len(text),t,line.box))
@@ -36,6 +44,10 @@ def group(blocks,page=None):
             if kind not in ('stroke-path','fill-path'):continue
             x0,y0,x1,y1=r
             if x1-x0>22 and y1-y0<=12:rules.append((x0,(y0+y1)*.5,x1))
+    saved=[]
+    if page is not None and blocks and blocks[0].kind=='text':
+        from flow_edit import recover
+        saved,blocks=recover(page,blocks)
     tracks=[]
     for b in sorted(blocks,key=lambda t:(t.box.y0,t.box.x0)):
         match=None; best=1e9
@@ -45,11 +57,13 @@ def group(blocks,page=None):
             scan=a.kind=='ocr'
             if size<1 or not .94*size<dy<(2.17 if scan else 1.92)*size:continue
             color_error=max(abs(((a.color>>s)&255)-((b.color>>s)&255)) for s in (16,8,0))
-            if (a.kind!=b.kind or a.family!=b.family or abs(size-b.size)>max(.35,(.09 if scan else .04)*size)
+            hanging=(len(track)==1 and list_start(a.text) and not scan and
+                     -.2*size<=b.box.x0-a.box.x0<=2.8*size and dy<=1.65*size)
+            if (a.kind!=b.kind or (a.family!=b.family and not hanging) or abs(size-b.size)>max(.35,(.09 if scan or hanging else .04)*size)
                     or abs(getattr(a,'angle',0.))>=1.8 or abs(getattr(b,'angle',0.))>=1.8
-                    or color_error>(12 if scan else 0) or LIST.match(b.text)):continue
+                    or color_error>(12 if scan or hanging else 0) or list_start(b.text)):continue
             dx=abs(a.box.x0-b.box.x0)
-            if dx>size*.65 or min(a.box.width,b.box.width)<size*.92:continue
+            if not hanging and (dx>size*.65 or min(a.box.width,b.box.width)<size*.92):continue
             if len(track)>1:
                 last=a.box.y0-track[-2].box.y0
                 if abs(dy-last)>.26*size:continue
@@ -70,7 +84,7 @@ def group(blocks,page=None):
         if len(t)>1 and any(b.box.intersects(candidate.box) and all(b is not item for item in t) for b in blocks):
             result.extend(t)
         else:result.append(candidate)
-    return result
+    return sorted(saved+result,key=lambda b:(b.box.y0,b.box.x0)) if saved else result
 
 def offset(block,x,y):
     """Map to original row before live reflow. Qt measures cursor indices in UTF-16."""

@@ -22,14 +22,19 @@ def encode(b):
         if data[key] is not None:data[key]=list(data[key])
     data['areas']=[list(a) for a in b.areas]
     data['members']=[(n,t,list(a)) for n,t,a in b.members]
+    data['sections']=[encode(l) for l in b.sections]
+    data['region_lines']=[encode(l) for l in b.region_lines]
     return data
 
 def decode(data):
+    data['sections']=tuple(decode(l) for l in data.get('sections',()))
+    data['region_lines']=tuple(decode(l) for l in data.get('region_lines',()))
     for key in ('box','cell'):
         if data[key] is not None:data[key]=pdf.Rect(data[key])
     data['areas']=tuple(pdf.Rect(r) for r in data['areas'])
     data['members']=tuple((n,t,pdf.Rect(a)) for n,t,a in data['members'])
     data['styles']=tuple(tuple(r) for r in data['styles'])
+    data['quad']=tuple(tuple(p) for p in data.get('quad',()))
     return Block(**data)
 
 class Journal:
@@ -63,8 +68,9 @@ class Journal:
                 self.clean();return
             state=dict(source=str(h.src.resolve()),index=h.index,mode=h.mode)
             if editing:
-                state['draft']=dict(block=encode(h.active),text=h.box.toPlainText(),
-                                    styles=text_format.styles(h.box),family=h.family.currentText(),
+                state['draft']=dict(block=encode(h.sourceBlock()),
+                                    target=list(h.active.box) if h._boxResized and not h.autoExpanded else None,text=h.box.toPlainText(),
+                                    styles=text_format.styles(h.box),family=h.family.currentText(),match=h.scanMatch.choice,tuning=h.scanMatch.tuning,ink_range=h.scanMatch.selection,
                                     size=h.fontSize.value(),color=h.color,flow=h.flow.currentText(),
                                     background=h.bg.currentText(),align=h.alignment.currentIndex())
             generation=self.generation
@@ -110,10 +116,18 @@ class Journal:
         draft=state.get('draft')
         if draft:b=decode(draft['block'])
         h=self.host
-        h.src=Path(state['source']);h.saved=None;h.back=[];h.forward=[]
+        h.src=Path(state['source']);h.openedRaw=None;h.saved=None;h.back=[];h.forward=[]
         h.pages.clear();h.reset(raw,state['index']);h.setMode(state['mode'])
         if draft:
             h.begin(b)
+            if h.scanMatch.primary and draft.get('match') in h.scanMatch.primary.choices:
+                h.scanMatch.choice=draft['match']
+            h.setInkTuning(draft.get('tuning'),refresh=False)
+            selected=draft.get('ink_range')
+            if (isinstance(selected,list) and len(selected)==2 and all(type(x)==int for x in selected)
+                    and 0<=selected[0]<selected[1]<=text_format.qtpos(b.text,len(b.text))):
+                h.scanMatch.selection=tuple(selected)
+            if draft.get('target'):h.resizeActiveBox(pdf.Rect(draft['target']))
             h.syncing=True
             try:
                 edited=replace(b,text=draft['text'],styles=draft['styles'])

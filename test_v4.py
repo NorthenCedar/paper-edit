@@ -1,4 +1,5 @@
 from app import *
+import widget_events
 from PySide6.QtTest import QTest
 import time,faulthandler
 faulthandler.dump_traceback_later(130,exit=True)
@@ -30,10 +31,10 @@ def page(n):
     app.processEvents()
     assert (w.index+1,w.pages.currentRow()+1,w.pageNo.value())==(n,n,n),(w.index,w.pages.currentRow(),w.pageNo.value())
 def thumb(n):
-    QTest.mouseClick(w.pages.viewport(),Qt.LeftButton,pos=w.pages.visualItemRect(w.pages.item(n-1)).center())
+    widget_events.mouseClick(w.pages.viewport(),Qt.LeftButton,pos=w.pages.visualItemRect(w.pages.item(n-1)).center())
     page(n)
 def click(x,y):
-    QTest.mouseClick(w.paper,Qt.LeftButton,pos=QPointF(x*w.z,y*w.z).toPoint())
+    widget_events.mouseClick(w.paper,Qt.LeftButton,pos=QPointF(x*w.z,y*w.z).toPoint())
     app.processEvents()
 demo()
 app=QApplication([]);app.setStyle('Fusion');app.setStyleSheet(STYLE)

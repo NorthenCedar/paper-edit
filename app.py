@@ -8,8 +8,9 @@ from PySide6.QtWidgets import *
 from PySide6.QtCore import Qt,QRectF,QPointF,QSize,QThread,Signal,QTimer
 from PySide6.QtGui import *
 from engine import *
-import restore
+import restore,ink_session
 import paragraphs as reading
+import paper_text,region_edit,scan_preview,scan_match
 import grid_edit,gestures,text_format,document_ui,recovery,stamps,ui_polish
 
 from desk import STYLE,Frame,Drag,Light,decorate
@@ -50,7 +51,9 @@ class Reader(QThread):
     def __init__(self,data):
         super().__init__();self.data=data
     def run(self):
-        try: self.ready.emit(recognize(*self.data),'')
+        try:
+            result=recognize(*self.data,cancelled=self.isInterruptionRequested)
+            if not self.isInterruptionRequested():self.ready.emit(result,'')
         except Exception as e: self.ready.emit([],str(e))
 
 class Inpaint(QThread):
@@ -62,17 +65,151 @@ class Inpaint(QThread):
         try:self.ready.emit(self.key,restore.repair_data(self.payload,self.key[1]),'')
         except Exception as e:self.ready.emit(self.key,None,str(e))
 
+class _GlyphMaskHighlighter(QSyntaxHighlighter):
+    """Hide Qt's ugly '?' replacement diamond for \\ufffd whenever a real captured glyph image exists."""
+    def highlightBlock(self,text):
+        if not faces.GLYPH_IMAGES:return
+        fmt=QTextCharFormat()
+        fmt.setForeground(QColor(0,0,0,0))
+        for i,ch in enumerate(text):
+            if ch in faces.GLYPH_IMAGES:
+                self.setFormat(text_format.qtpos(text,i),1,fmt)
+
+
+class GlyphTextEdit(QPlainTextEdit):
+    """QPlainTextEdit that paints real captured glyph images inline in place of \\ufffd while editing."""
+    def __init__(self,*args,**kwargs):
+        super().__init__(*args,**kwargs)
+        self._glyphHighlighter=_GlyphMaskHighlighter(self.document())
+        self._glyphPixCache={}
+    def _glyphPixmap(self,ch):
+        entry=faces.GLYPH_IMAGES.get(ch)
+        if not entry:return None
+        png_bytes,w_ratio,h_ratio,asc_ratio=entry
+        key=(ch,id(png_bytes))
+        cached=self._glyphPixCache.get(key)
+        if cached is None:
+            pm=QPixmap()
+            pm.loadFromData(png_bytes,'PNG')
+            cached=(pm,w_ratio,h_ratio,asc_ratio)
+            self._glyphPixCache={key:cached}
+        return cached
+    def paintEvent(self,e):
+        super().paintEvent(e)
+        if not faces.GLYPH_IMAGES:return
+        p=QPainter(self.viewport())
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        fm=QFontMetrics(self.font())
+        fpx=max(8.0,float(self.font().pixelSize() if self.font().pixelSize()>0 else fm.height()*0.82))
+        cur=QTextCursor(self.document())
+        vp_rect=self.viewport().rect()
+        block=self.firstVisibleBlock()
+        while block.isValid():
+            txt=block.text()
+            if any(c in faces.GLYPH_IMAGES for c in txt):
+                base_pos=block.position()
+                for idx,ch in enumerate(txt):
+                    if ch not in faces.GLYPH_IMAGES:continue
+                    cached=self._glyphPixmap(ch)
+                    if not cached or cached[0].isNull():continue
+                    pm,w_ratio,h_ratio,asc_ratio=cached
+                    idx=text_format.qtpos(txt,idx)
+                    cur.setPosition(base_pos+idx)
+                    r0=self.cursorRect(cur)
+                    if r0.top()>vp_rect.bottom():break
+                    if r0.bottom()<vp_rect.top():continue
+                    cur.setPosition(base_pos+idx+1)
+                    r1=self.cursorRect(cur)
+                    cell_w=max(4,r1.left()-r0.left()) if r1.top()==r0.top() else max(4,round(w_ratio*fpx))
+                    draw_w=min(cell_w,max(4.0,w_ratio*fpx))
+                    draw_h=max(4.0,h_ratio*fpx)
+                    dx=r0.left()+max(0.0,(cell_w-draw_w)*0.5)
+                    dy=r0.top()+fm.ascent()-asc_ratio*fpx
+                    p.drawPixmap(QRectF(dx,dy,draw_w,draw_h),pm,QRectF(pm.rect()))
+            block=block.next()
+        p.end()
+
+
+class SheetInput(paper_text.PaperInput,GlyphTextEdit):
+    def __init__(self,parent):
+        super().__init__(parent)
+        self.setupCaret()
+
 class Paper(QWidget):
     def __init__(self,host):
         super().__init__();self.host=host;self.setMouseTracking(True)
         self.start=self.drag=self.hover=None
         self.dropperPos=None;self.dropperColor=None
         self.panStart=None;self.panScroll=None
+        self.boxDrag=None;self.boxHover=None;self.dragPic=None
+    def _active_frame(self):
+        h=self.host
+        if self.boxDrag is not None:return qr(h.active.box,h.z).adjusted(-3,-3,3,3)
+        if h.inline.isVisible():
+            if h.inline.mapped():
+                frame=qr(h.liveFrame,h.z)
+                if h.inline.composing and h.active.cell is None:frame=frame.united(h.inline.compositionRect())
+                return frame.adjusted(-3,-3,3,3)
+            return QRectF(h.inline.geometry()).adjusted(-2,-2,2,2)
+        return qr(h.active.box,h.z)
+    def _active_handles(self):
+        """Classic Windows 8-handle selection box: 4 corners + 4 edge midpoints centered ON the dashed border."""
+        h=self.host
+        if not h.active or h.active.cell is not None or h.busy or h.job or h.compare:return ()
+        q=self._active_frame()
+        l,t,r,b=q.left(),q.top(),q.right(),q.bottom()
+        cx,cy=q.center().x(),q.center().y()
+        def sq(x,y):return QRectF(x-3,y-3,6,6),QRectF(x-6,y-6,12,12)
+        pts=[
+            ('tl',l,t,Qt.SizeFDiagCursor),
+            ('tr',r,t,Qt.SizeBDiagCursor),
+            ('bl',l,b,Qt.SizeBDiagCursor),
+            ('br',r,b,Qt.SizeFDiagCursor),
+            ('top',cx,t,Qt.SizeVerCursor),
+            ('bottom',cx,b,Qt.SizeVerCursor),
+            ('left',l,cy,Qt.SizeHorCursor),
+            ('right',r,cy,Qt.SizeHorCursor),
+        ]
+        return tuple((name,*sq(px,py),cur) for name,px,py,cur in pts)
+    def _move_grip(self):
+        q=self._active_frame()
+        x=q.left()-26 if q.left()>=27 else min(self.width()-19,q.right()+8)
+        y=q.center().y()-11
+        if x<=q.right() and x>=q.left():
+            x=q.left()+9
+            y=q.top()-29 if q.top()>=29 else q.bottom()+7
+        return QRectF(x,y,18,22)
+    def _can_move(self):
+        h=self.host
+        return bool(h.active and h.active.cell is None and abs(h.active.angle)<1.8
+                    and not h.busy and not h.job and not h.compare)
+    def _hit_box_handle(self,pos):
+        pt=QPointF(pos)
+        for name,_,hit_r,cur in self._active_handles():
+            if hit_r.contains(pt):return name,cur
+        if self._can_move():
+            q=self._active_frame()
+            if self._move_grip().contains(pt) or (q.adjusted(-4,-4,4,4).contains(pt)
+                    and not q.adjusted(3,3,-3,-3).contains(pt)):
+                return 'move',Qt.SizeAllCursor
+        return None,None
     def paintEvent(self,event):
         a=QPainter(self);a.setRenderHint(QPainter.SmoothPixmapTransform)
         h=self.host
         if not hasattr(h,'pic'):return
-        a.drawPixmap(self.rect(),h.pic)
+        moving=self.boxDrag and self.boxDrag[0]=='move' and self.dragPic is not None
+        show_backdrop=(h.active and h.inline.isVisible() and not h.inline.mapped() and not h.inkPreview and not h.compare and getattr(h,'editBackdrop',None) is not None)
+        a.drawPixmap(self.rect(),h.editBackdrop if (moving and h.editBackdrop) or show_backdrop else h.pic)
+        if (h.active and h.inline.isVisible() and not moving and not h.compare and h.scanDraft):
+            scan_preview.paint(h,a)
+        if show_backdrop and h.active.kind=='ocr' and h.active.region_lines:
+            # The viewport itself is translucent. Paint an opaque draft surface
+            # on the sheet so the original scan cannot bleed through Qt text.
+            a.fillRect(h.inline.geometry(),QColor('#fff9eb' if h.layoutBlocked else '#fffdf7'))
+        if h.active and h.inline.isVisible() and h.inline.mapped() and h.inline.composing and not h.compare:
+            h.inline.paintComposition(a)
+        if moving:
+            a.drawPixmap(qr(h.active.box,h.z),self.dragPic,self.dragCrop)
         if h.compare:return
         def mark(r,col,style=Qt.SolidLine):
             a.setPen(QPen(QColor(col),1.4,style));fill=QColor(col);fill.setAlpha(15)
@@ -84,7 +221,44 @@ class Paper(QWidget):
                 a.setBrush(fill);a.drawPolygon(poly)
             else:
                 mark(b.box,col,style)
-        if h.active:
+        if h.busy:
+            # Unmistakable live scanning animation + pill badge while local OCR is running.
+            target_r=qr(getattr(h,'ocrTarget',None) or h.page.rect,h.z)
+            phase=(getattr(h,'shimmerPhase',0)%100)/100.0
+            a.save();a.setRenderHint(QPainter.Antialiasing)
+            if getattr(h,'area',None) or getattr(h,'readCell',None) or getattr(h,'clickpoint',None):
+                grad=QLinearGradient(target_r.left()-target_r.width()*.35+target_r.width()*1.7*phase,target_r.top(),
+                                     target_r.left()+target_r.width()*1.7*phase,target_r.bottom())
+                grad.setColorAt(0,QColor(38,107,59,18))
+                grad.setColorAt(.5,QColor(68,188,112,92))
+                grad.setColorAt(1,QColor(38,107,59,18))
+                a.setPen(QPen(QColor('#266b3b'),1.6,Qt.DashLine));a.setBrush(grad)
+                a.drawRoundedRect(target_r.adjusted(-2,-2,2,2),4,4)
+            else:
+                scan_y=target_r.top()+target_r.height()*phase
+                band=QLinearGradient(0,scan_y-38,0,scan_y+12)
+                band.setColorAt(0,QColor(38,107,59,0))
+                band.setColorAt(.82,QColor(68,188,112,56))
+                band.setColorAt(1,QColor(38,107,59,130))
+                a.setPen(Qt.NoPen);a.setBrush(band)
+                a.drawRect(QRectF(target_r.left(),max(target_r.top(),scan_y-38),target_r.width(),min(50,target_r.bottom()-max(target_r.top(),scan_y-38))))
+                a.setPen(QPen(QColor('#288646'),2.0))
+                a.drawLine(QPointF(target_r.left(),scan_y),QPointF(target_r.right(),scan_y))
+            dots='·'*(1+(getattr(h,'shimmerPhase',0)//14)%3)
+            label_txt=f'正在本地识别文字 {dots}  Esc 取消'
+            a.setFont(QFont('Microsoft YaHei UI',9,QFont.DemiBold))
+            fm=a.fontMetrics()
+            pw=fm.horizontalAdvance(label_txt)+26; ph=30
+            bx=max(10.,min(self.width()-pw-10.,target_r.center().x()-pw*.5))
+            by=target_r.top()-ph-8 if target_r.top()>ph+14 else min(self.height()-ph-10.,target_r.bottom()+8)
+            if not (getattr(h,'area',None) or getattr(h,'readCell',None) or getattr(h,'clickpoint',None)):
+                by=max(16.,min(self.height()-ph-16.,h.scroll.verticalScrollBar().value()+h.scroll.viewport().height()*.42-22))
+            a.setPen(QPen(QColor(255,255,255,55),1));a.setBrush(QColor(22,42,30,224))
+            a.drawRoundedRect(QRectF(bx,by,pw,ph),15,15)
+            a.setPen(QColor('#f4f9f5'))
+            a.drawText(QRectF(bx,by,pw,ph),Qt.AlignCenter,label_txt)
+            a.restore()
+        elif h.active:
             if h.job:
                 # Smooth emerald shimmer inside active OCR box while local LaMa is running.
                 box_r=qr(h.active.box,h.z)
@@ -95,7 +269,30 @@ class Paper(QWidget):
                 grad.setColorAt(.5,QColor(82,196,118,95))
                 grad.setColorAt(1,QColor(38,107,59,18))
                 a.setPen(QPen(QColor('#266b3b'),1.5,Qt.DashLine));a.setBrush(grad);a.drawRect(box_r)
-            elif h.inline.isVisible():mark_block(h.active,'#266b3b')
+            elif h.inline.isVisible():
+                if abs(getattr(h.active,'angle',0.))>=1.8 and len(getattr(h.active,'quad',()))==4:
+                    mark_block(h.active,'#266b3b')
+                else:
+                    q=self._active_frame()
+                    a.save()
+                    a.setPen(QPen(QColor('#266b3b'),1.0,Qt.DashLine))
+                    a.setBrush(Qt.NoBrush);a.drawRect(q)
+                    # Classic Windows 8 square handles directly on the 4 corners & 4 edges of the dashed line.
+                    for hname,vrect,_,_ in self._active_handles():
+                        hot=(self.boxDrag and self.boxDrag[0]==hname) or self.boxHover==hname
+                        a.setPen(QPen(QColor('#1c6a37'),1.0))
+                        a.setBrush(QColor('#266b3b' if hot else '#ffffff'))
+                        a.drawRect(vrect)
+                    if self._can_move():
+                        grip=self._move_grip()
+                        a.setPen(Qt.NoPen)
+                        a.setBrush(QColor('#398957' if self.boxHover=='move' else '#24673c'))
+                        a.drawRoundedRect(grip,5,5)
+                        a.setBrush(QColor('#ffffff'))
+                        for dx in (-2.5,2.5):
+                            for dy in (-5.,0.,5.):
+                                a.drawEllipse(grip.center()+QPointF(dx,dy),1.25,1.25)
+                    a.restore()
             elif h.report.get('reason') and h.report.get('reason')!='仅改动差异文字':
                 a.setPen(QPen(QColor(38,107,59,135),1,Qt.DashLine))
                 a.setBrush(Qt.NoBrush);a.drawRect(qr(h.report.get('box',h.active.box),h.z).adjusted(-2,-2,2,2))
@@ -143,10 +340,33 @@ class Paper(QWidget):
             self.dropperColor=self._sample_pixel(p)
             self.setCursor(Qt.CrossCursor);self.update();return
         if h.busy:return
+        if self.boxDrag is not None and h.active:
+            hname,orig=self.boxDrag
+            x,y=self.point(e); pr=h.page.rect
+            if hname=='move':
+                from geometry_edit import translate
+                h.resizeActiveBox(translate(orig,x-self.boxStart[0],y-self.boxStart[1],pr))
+                return
+            x=(orig.x0 if hname in ('left','tl','bl') else orig.x1)+x-self.boxStart[0]
+            y=(orig.y0 if hname in ('top','tl','tr') else orig.y1)+y-self.boxStart[1]
+            nx0,ny0,nx1,ny1=orig.x0,orig.y0,orig.x1,orig.y1
+            min_h=max(10.,h.active.size*1.05)
+            if hname in ('right','tr','br'):nx1=min(pr.width-4.,max(nx0+24.,x))
+            if hname in ('left','tl','bl'):nx0=max(4.,min(nx1-24.,x))
+            if hname in ('bottom','bl','br'):ny1=min(pr.height-4.,max(ny0+min_h,y))
+            if hname in ('top','tl','tr'):ny0=max(4.,min(ny1-min_h,y))
+            h.resizeActiveBox(pdf.Rect(nx0,ny0,nx1,ny1))
+            return
         if h.picture:
             self.pictureMove(*self.point(e));return
         if h.gesture.move(*self.point(e)):return
-        if h.active:return
+        if h.active:
+            hname,cur=self._hit_box_handle(e.position())
+            if hname!=self.boxHover:
+                self.boxHover=hname;self.update()
+            if cur is not None:self.setCursor(cur)
+            else:self.unsetCursor()
+            return
         x,y=self.point(e)
         if self.start:
             a,b=self.start;self.drag=pdf.Rect(min(a,x),min(b,y),max(a,x),max(b,y))
@@ -162,7 +382,9 @@ class Paper(QWidget):
         self.host.picturePoint=None
         self.dropperPos=None;self.dropperColor=None
         self.hover=None
-        if not self.host.gesture.start:
+        if self.boxHover is not None and not self.boxDrag:
+            self.boxHover=None
+        if not self.host.gesture.start and not self.boxDrag:
             self.host.gesture.edge=None
             self.unsetCursor()
         self.update()
@@ -179,6 +401,20 @@ class Paper(QWidget):
             else:
                 h.stopColorPick()
             return
+        if e.button()==Qt.LeftButton and not h.busy and h.active and h.active.cell is None:
+            hname,cur=self._hit_box_handle(e.position())
+            if hname is not None:
+                self.boxStart=self.point(e)
+                h.captureDraft()
+                self.dragPic=None
+                if hname=='move' and h.inline.mapped() and h.editBackdrop:
+                    self.dragPic=h.pic
+                    r=h.liveFrame
+                    sx,sy=self.dragPic.width()/h.page.rect.width,self.dragPic.height()/h.page.rect.height
+                    self.dragCrop=QRectF(r.x0*sx,r.y0*sy,r.width*sx,r.height*sy)
+                self.boxDrag=(hname,pdf.Rect(h.liveFrame if h.inline.mapped() else h.active.box))
+                h.timer.stop()
+                self.setCursor(cur);self.update();return
         if e.button()==Qt.LeftButton and not h.busy and h.gesture.press(*self.point(e)):return
         if e.button()==Qt.LeftButton and h.active:
             h.paperClick(*self.point(e));return
@@ -188,6 +424,17 @@ class Paper(QWidget):
         if self.panStart is not None:
             self.panStart=self.panScroll=None
             self.setCursor(Qt.OpenHandCursor if getattr(self.host,'spacePan',False) else Qt.ArrowCursor)
+            return
+        if self.boxDrag is not None:
+            moving=self.boxDrag[0]=='move' and self.dragPic is not None
+            self.boxDrag=None;self.dragPic=None;self.unsetCursor();self.update()
+            if self.host.active:
+                self.host.queue()
+                if moving or self.host.expandedScan():
+                    self.host.timer.stop()
+                    self.host.preview()
+                self.host.status.setText('拖绿色手柄移动，拖白色方块调大小。Ctrl+Enter 应用，Esc 取消。')
+                if self.host.inline.isVisible():self.host.inline.setFocus(Qt.MouseFocusReason)
             return
         if self.host.gesture.release(*self.point(e)):return
         if not self.start:return
@@ -263,7 +510,12 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.setAcceptDrops(True);self.mode=0;self.z=1.25;self.active=None;self.ocr=[];self.busy=False
         self.gesture=gestures.Gestures(self);self.scanGroups=[];self.autoParagraph=True;self.cellRects=None;self.nextAction=None;self.job=None;self.request=0;self.patches={};self.pending='';self.report={}
         self.journal=None;self.pickingColor=False;self.spacePan=False;self.shimmerPhase=0;self._eraseMode=False
+        self.editBackdrop=None;self.activeQtFont=None;self.ocrTarget=None;self._boxResized=False;self._freeRight=0.;self._origBox=None
         self.pageCache=ui_polish.PageCache(8)
+        self.retiredReaders=set()
+        QApplication.instance().aboutToQuit.connect(self.waitReaders)
+        self.inkPreview=None;self.choosingInk=False
+        self.inkStates={}
         self.compare=False;self.back=[];self.forward=[];self.raw=self.saved=None;self.doc=None
         self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.timeout.connect(self.preview)
         self.thumbTimer=QTimer(self);self.thumbTimer.timeout.connect(self.thumb)
@@ -278,7 +530,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.lights=[]
         for col,title,fn in [('#ff5f57','关闭',self.close),('#febc2e','最小化',self.showMinimized),('#28c840','最大化 / 还原',self.maximize)]:
             lamp=Light(col,title,fn);lights.addWidget(lamp);self.lights.append(lamp)
-        lights.addStretch();lights.addWidget(label('v0.9','tag'));lights.addSpacing(4)
+        lights.addStretch();lights.addWidget(label('v0.9.20','tag'));lights.addSpacing(4)
         rail.addWidget(controls)
         identity=Drag();ids=row(space=11);ids.setContentsMargins(4,8,0,12);identity.setLayout(ids)
         emblem=QLabel();emblem.setFixedSize(38,38)
@@ -288,10 +540,12 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         rail.addWidget(identity)
         rail.addWidget(label('  编辑工具'))
         rail.addSpacing(4);self.modes=[]
-        for i,(t,key,tip) in enumerate([('改文字','text','点击文字直接输入  ·  快捷键 1'),('改段落','paragraph','合并相邻的同格式文字行  ·  快捷键 2'),
+        for i,(t,key,tip) in enumerate([('改文字','text','点击文字直接输入  ·  快捷键 1'),('改文字','paragraph','合并相邻的同格式文字行  ·  快捷键 2'),
                 ('框选改字','box','拖框识别图中文字、手写体或倾斜字  ·  快捷键 3'),('加文字','add','拖出一个文本框  ·  快捷键 4'),('换图','image','点击原图或拖框替换  ·  快捷键 5'),('改表格','grid','拖动内部分隔线调整行高或列宽  ·  快捷键 6'),('移动对象','move','拖动文字块和图片，拖动图片四角等比缩放  ·  快捷键 7'),('擦除区域','eraser','拖框无痕擦除水印、污点、日期或文字  ·  快捷键 8')]):
             b=decorate(btn('  '+t,lambda j=i:self.changeMode(j),'mode',tip),key,'#e0e9e1')
-            b.setCheckable(True);self.modes.append(b);rail.addWidget(b)
+            b.setCheckable(True);self.modes.append(b)
+            if i==1:b.setParent(self);b.hide()  # Keep shortcut 2 for drag-only paragraph selection.
+            else:rail.addWidget(b)
         self.scan=decorate(btn('  识别本页',self.scanHere,'mode','本地 OCR 识别扫描件和照片'),'ocr','#e0e9e1')
         rail.addWidget(self.scan);rail.addSpacing(12)
         self.pageTotal=label('','subtitle');rail.addLayout(row(label('  页面'),None,self.pageTotal));rail.addSpacing(3)
@@ -322,15 +576,21 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.recentBtn.setFixedWidth(34)
         self.save=decorate(btn(' 另存 PDF',self.saveAs,'primary','另存为副本  ·  Ctrl+S'),'save','white')
         self.title=label('','mono');self.title.setTextFormat(Qt.PlainText);self.title.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
-        top.addWidget(label('编辑文档','title'));top.addSpacing(5);top.addWidget(self.title,1)
+        self.heading=label('编辑文档','title');self.imageSize=None
+        top.addWidget(self.heading);top.addSpacing(5);top.addWidget(self.title,1)
         self.buildDocumentTools(top,v,btn,decorate)
         top.addWidget(self.op);top.addWidget(self.recentBtn);top.addWidget(self.save)
         tools=bar(48,'toolbar')
+        self.openedRaw=None
+        self.restoreBtn=btn('一键复原',self.restoreOriginal,'border','恢复到打开时的整份文档，已应用的修改可用 Ctrl+Z 找回')
+        self.restoreBtn.setStyleSheet('padding:4px 6px;font-size:13px')
         self.undo=decorate(btn(' 撤销',lambda:self.undoEdit(-1),tip='Ctrl+Z'),'undo')
         self.redo=decorate(btn(' 重做',lambda:self.undoEdit(1),tip='Ctrl+Y'),'redo')
         self.zoom=btn('125%',self.zoomMenu,tip='点击选择缩放比例')
         self.zoom.setMinimumWidth(52);self.zoom.setStyleSheet('font:13px Consolas;color:#474b44;padding:4px 6px')
-        tools.addWidget(self.undo);tools.addWidget(self.redo)
+        for button in (self.undo,self.redo,self.restoreBtn):
+            button.setFocusPolicy(Qt.NoFocus)
+            tools.addWidget(button)
         self.autoBtn=btn('自动分段',self.toggleAuto,'border','点击切换自动识别段落或只改一行')
         self.autoBtn.setCheckable(True);self.autoBtn.setChecked(True)
         self.focusBtn=btn('只看纸面',self.togglePanel,'border','折叠右侧编辑栏，继续在纸面输入')
@@ -338,13 +598,22 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         tools.addWidget(self.autoBtn);tools.addWidget(self.focusBtn)
         self.formatBar=QWidget()
         fmt=row(space=3);self.formatBar.setLayout(fmt)
-        self.boldBtn=btn('加粗',lambda:self.applyStyle('bold'),'border','选区加粗 · Ctrl+B，未选择时作用于整段')
+        self.styleButtons={}
+        for name,title,tip,style in [
+            ('bold','B','加粗 · Ctrl+B','font-weight:800'),
+            ('italic','I','斜体 · Ctrl+I','font-style:italic'),
+            ('underline','U','下划线 · Ctrl+U','text-decoration:underline'),
+            ('strike','S','删除线 · Ctrl+Shift+X','text-decoration:line-through')]:
+            button=btn(title,lambda n=name:self.applyStyle(n),'border',tip)
+            button.setCheckable(True);button.setFixedWidth(29);button.setAccessibleName(tip.split()[0])
+            button.setStyleSheet('QPushButton#border{padding:3px 1px;font-size:15px;'+style+'}QPushButton#border:checked{background:#d6eddb;color:#155a33;border-color:#81ae8a}')
+            self.styleButtons[name]=button
+        self.boldBtn=self.styleButtons['bold'];self.italicBtn=self.styleButtons['italic']
         self.inkBtn=btn('字色',lambda:self.applyStyle('color'),'border','更改选中文字的颜色')
-        self.clearBtn=btn('清除格式',lambda:self.applyStyle('clear'),'border','取消局部加粗和颜色')
-        for button in (self.boldBtn,self.inkBtn,self.clearBtn):
-            button.setFocusPolicy(Qt.NoFocus)
-            button.setStyleSheet('padding:4px 6px;font-size:13px;'+('font-weight:bold' if button is self.boldBtn else ''))
-            fmt.addWidget(button)
+        self.clearBtn=btn('清除格式',lambda:self.applyStyle('clear'),'border','清除所选文字的局部格式')
+        for button in (self.inkBtn,self.clearBtn):button.setStyleSheet('padding:3px 5px;font-size:13px;')
+        for button in (*self.styleButtons.values(),self.inkBtn,self.clearBtn):
+            button.setFocusPolicy(Qt.NoFocus);fmt.addWidget(button)
         tools.addWidget(self.formatBar)
         self.tableBar=QWidget()
         layout=row(space=3);self.tableBar.setLayout(layout);self.tableButtons={}
@@ -353,6 +622,10 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             b.setStyleSheet('padding:4px 5px;font-size:13px')
             self.tableButtons[name]=b;layout.addWidget(b)
         tools.addWidget(self.tableBar);tools.addStretch()
+        self.toolsLayout=tools
+        self.moreTools=bar(40,'toolbar')
+        self.moreTools.parentWidget().hide()
+        self.toolsOnSecondRow=False
         for b in [decorate(btn('',lambda:self.scale(.8),tip='缩小'),'minus'),self.zoom,
                   decorate(btn('',lambda:self.scale(1.25),tip='放大'),'plus'),decorate(btn(' 适宽',self.fit,tip='适应窗口宽度'),'fit')]:tools.addWidget(b)
         body=row(space=0);v.addLayout(body,1)
@@ -366,12 +639,39 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.dropOverlay=ui_polish.DropOverlay(self.scroll)
         self.scroll.installEventFilter(self)
         self.side=QFrame();self.side.setObjectName('side');self.side.setFixedWidth(288);body.addWidget(self.side)
-        s=QVBoxLayout(self.side);s.setContentsMargins(18,18,18,18);s.setSpacing(11)
-        self.kind=label('','title');s.addLayout(row(self.kind,None,btn('取消',self.cancel,tip='Esc')))
+        side_root=QVBoxLayout(self.side);side_root.setContentsMargins(0,0,0,0);side_root.setSpacing(0)
+        self.sideStack=QStackedWidget();side_root.addWidget(self.sideStack)
+        # Page 0: Docked idle/context panel (never jumps layout when clicking in/out of text)
+        self.idlePanel=QWidget()
+        idle=QVBoxLayout(self.idlePanel);idle.setContentsMargins(18,18,18,18);idle.setSpacing(12)
+        self.idleTitle=label('改文字','title');idle.addWidget(self.idleTitle)
+        self.idleDoc=label('','info');self.idleDoc.setWordWrap(True);idle.addWidget(self.idleDoc)
+        self.idleGuide=label('','muted');self.idleGuide.setWordWrap(True);idle.addWidget(self.idleGuide)
+        idle_rule=QFrame();idle_rule.setStyleSheet('background:#dde2da');idle_rule.setFixedHeight(1);idle.addWidget(idle_rule)
+        idle.addWidget(label('快捷操作','muted'))
+        self.openImageBtn=decorate(btn(' 打开图片改字',lambda:self.finishThen(lambda:self.choose(True)),'border','打开照片或截图，识别并修改文字'),'folder')
+        idle.addWidget(self.openImageBtn)
+        idle.addWidget(decorate(btn(' 识别本页图中文字',self.scanHere,'border','本地 OCR 识别当前页的图片与扫描件'),'ocr'))
+        idle.addWidget(decorate(btn(' 快捷键与使用技巧',self.help,'border','查看全部快捷键  ·  F1 / Ctrl+/'),'help'))
+        self.idleSave=decorate(btn(' 另存 PDF 副本',self.saveAs,'border','保存修改后的副本  ·  Ctrl+S'),'save')
+        idle.addWidget(self.idleSave)
+        idle.addStretch(1)
+        self.sideStack.addWidget(self.idlePanel)
+        # Page 1: Active selection property inspector
+        self.editPanel=QWidget()
+        s=QVBoxLayout(self.editPanel);s.setContentsMargins(18,18,18,18);s.setSpacing(11)
+        self.sideStack.addWidget(self.editPanel)
+        from match_panel import MatchPanel
+        self.matchPanel=MatchPanel(self)
+        self.sideStack.addWidget(self.matchPanel)
+        self.matchButton=btn('字体匹配',self.matchPanel.open,'border','对照原稿，为新增字选择字体')
+        self.matchButton.setStyleSheet('font-size:13px;padding:4px 6px;color:#23753d')
+        self.matchButton.hide()
+        self.kind=label('','title');s.addLayout(row(self.kind,None,self.matchButton,btn('取消',self.cancel,tip='Esc')))
         self.hint=label();self.hint.setTextFormat(Qt.PlainText);self.hint.setWordWrap(True);self.hint.setMaximumHeight(54);s.addWidget(self.hint)
-        self.box=QPlainTextEdit();self.box.setPlaceholderText('这里和纸面同步，留空可删除原文');self.box.setMinimumHeight(65)
+        self.box=GlyphTextEdit();self.box.setPlaceholderText('这里和纸面同步，留空可删除原文');self.box.setMinimumHeight(65)
         self.syncing=False
-        self.inline=QPlainTextEdit(self.paper);self.inline.setObjectName('inline')
+        self.inline=SheetInput(self.paper);self.inline.setObjectName('inline')
         self.lastSurface=self.inline
         self.inline.hide();self.inline.document().setDocumentMargin(1)
         self.inline.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -385,9 +685,11 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.box.textChanged.connect(self.sideChanged)
         for area in (self.inline,self.box):
             area.selectionChanged.connect(self.trackSelection)
+            area.cursorPositionChanged.connect(self.updateFormatButtons)
+            area.selectionChanged.connect(self.updateFormatButtons)
         self.box.setTabChangesFocus(True)
         self.typing=btn('回到纸面',self.startTyping,'border','把光标放回页面上的文字')
-        self.proof=btn('查看排版',self.proofreading,'border','退出输入框，检查实际的 PDF 排版')
+        self.proof=btn('排版方案',self.chooseLayout,'border','比较留白、字号及续页效果，再选用方案')
         self.alignment=combo(['原对齐','左对齐','居中','右对齐'])
         self.alignment.setToolTip('在可用区域内对齐，单行文字优先使用同一行的留白')
         self.alignment.setFixedWidth(80)
@@ -412,14 +714,19 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.col=btn('文字颜色',self.colorDialog,'border')
         self.dropperBtn=decorate(btn('',self.startColorPick,'border','从页面吸取颜色（Esc 取消）'),'dropper')
         self.dropperBtn.setFixedWidth(34)
-        self.flow=combo(['智能排版','自动续页','适应原框','固定字号'])
+        self.flow=combo(['智能排版','自动续页','适应原框','固定字号','借用留白','借用行高'])
         self.cellFit=label('格内自动排版')
         self.flowTitle=label('排版')
         s.addLayout(row(self.col,self.dropperBtn,None,self.flowTitle,self.flow,self.cellFit))
         self.bg=combo(['智能修复','AI 精细','AI 笔画','AI 整框','快速修补','纯色','白底']);self.bgLabel=label('背景')
-        self.flow.setToolTip('智能排版优先保留原字号和原位，利用相邻留白。放不下时自动续页。')
+        self.flow.setToolTip('点「排版方案」比较可行的调整。借用留白只移动本段，仅自动续页可插入新页。')
         self.bg.setToolTip('智能修复优先拟合纸色，复杂底图用本地 LaMa。AI 精细适合长条纹理和细字，AI 笔画只修字迹，AI 整框会重绘框内全部内容。')
-        s.addLayout(row(self.bgLabel,self.bg,None))
+        self.blurBtn=btn('模糊度 / 粗细',name='border')
+        self.blurBtn.setStyleSheet('QPushButton{font-size:13px;padding:5px 7px;color:#216835}'
+                                    'QPushButton:checked{background:#e1f2e6;border:1px solid #4a9960}')
+        self.blurBtn.setCheckable(True);self.blurBtn.setFocusPolicy(Qt.NoFocus)
+        self.blurBtn.toggled.connect(self.showInkControls);self.blurBtn.hide()
+        s.addLayout(row(self.bgLabel,self.bg,None,self.blurBtn))
         self.ocrTuneRow=QWidget()
         tune=row(space=6);self.ocrTuneRow.setLayout(tune)
         self.angleLabel=label('角度')
@@ -429,14 +736,42 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.blendCheck.setToolTip('按原图清晰度与纸纹做柔边与正片叠底融合，保留隐藏可选文字层')
         tune.addWidget(self.angleLabel);tune.addWidget(self.angleSpin);tune.addStretch();tune.addWidget(self.blendCheck)
         s.addWidget(self.ocrTuneRow);self.ocrTuneRow.hide()
-        self.info=label('','info');self.info.setWordWrap(True);self.info.setMinimumHeight(47);s.addWidget(self.info)
+        self.inkBar=QWidget()
+        ink=QVBoxLayout(self.inkBar);ink.setContentsMargins(0,0,0,0);ink.setSpacing(2)
+        self.autoInk=btn('恢复自动',lambda:self.setInkTuning((0,0,0)),'border')
+        self.autoInk.setFocusPolicy(Qt.NoFocus)
+        self.autoInk.setStyleSheet('padding:2px 6px;font-size:12px;color:#23753d')
+        self.autoInk.setToolTip('回到本次打开文档时的字迹，补字恢复为自动匹配。')
+        head=label('字迹微调');head.setStyleSheet('font-size:13px;font-weight:bold;color:#28573b')
+        ink.addLayout(row(head,None,self.autoInk))
+        self.inkSliders=[];self.inkValues=[]
+        for name,limit,tip in [('模糊度',180,'向左更清晰，向右更柔和'),
+                               ('粗细',180,'向左减细笔画，向右加粗'),
+                               ('大小',25,'调整字面大小，保持字距。放大范围受原行和字格限制。')]:
+            caption=label(name);caption.setFixedWidth(42)
+            val=label();val.setFixedWidth(42);val.setAlignment(Qt.AlignRight|Qt.AlignVCenter)
+            for item in (caption,val):item.setStyleSheet('font-size:13px;color:#365841')
+            knob=QSlider(Qt.Horizontal);knob.setRange(-limit,limit);knob.setFixedHeight(21)
+            knob.setPageStep(max(1,limit//10));knob.setAccessibleName('补字'+name)
+            knob.setFocusPolicy(Qt.NoFocus);knob.setToolTip(tip)
+            knob.setStyleSheet('QSlider::groove:horizontal{height:4px;background:#d6ddd5;border-radius:2px}'
+                               'QSlider::handle:horizontal{width:14px;margin:-5px 0;background:#277442;border-radius:7px}'
+                               'QSlider::handle:horizontal:hover{background:#399854}')
+            knob.valueChanged.connect(self.inkChanged)
+            knob.sliderReleased.connect(self.captureDraft)
+            self.inkSliders.append(knob);self.inkValues.append(val)
+            ink.addLayout(row(caption,knob,val,space=3))
+        self.blurSlider,self.weightSlider,self.scaleSlider=self.inkSliders
+        s.addWidget(self.inkBar);self.inkBar.hide()
+        self.info=label('','info');self.info.setWordWrap(True);self.info.setMinimumHeight(50);s.addWidget(self.info)
         self.original=btn('按住看原稿',name='border',tip='也可在非输入状态下按住 \\ 键对比原稿')
         self.original.pressed.connect(lambda:self.showOriginal(True));self.original.released.connect(lambda:self.showOriginal(False))
         self.copyBtn=decorate(btn('',lambda:self.copyText(self.box.toPlainText()),'border','复制当前文字到剪贴板'),'copy')
         self.copyBtn.setFixedWidth(34)
         s.addLayout(row(self.original,None,self.copyBtn,btn('清空文字',self.box.clear,'danger')))
         self.applyBtn=btn('应用修改    Ctrl + Enter',self.apply,'primary');s.addWidget(self.applyBtn)
-        self.side.hide()
+        self.sideStack.setCurrentIndex(0)
+        self.side.show()
         for sig in (self.alignment.currentIndexChanged,self.family.currentTextChanged,self.fontSize.valueChanged,self.flow.currentTextChanged,self.bg.currentTextChanged,self.angleSpin.valueChanged,self.blendCheck.toggled):
             sig.connect(self.queue)
         bottom=bar(46,'footer')
@@ -447,7 +782,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.nextPage=decorate(btn('',lambda:self.turn(1),tip='下一页'),'right')
         for w in [self.prevPage,self.pageNo,self.total,self.nextPage]:bottom.addWidget(w)
         bottom.addSpacing(6);bottom.addWidget(self.status,1)
-        for key,fn in [('Ctrl+PgDown',lambda:self.turn(1)),('Ctrl+PgUp',lambda:self.turn(-1)),('Ctrl+B',lambda:self.applyStyle('bold')),('Ctrl+O',self.openAnother),('Ctrl+S',self.saveAs),('Ctrl+Return',self.apply),('Esc',self.escapeAction),('Ctrl+F',lambda:self.findOpen(False)),('Ctrl+H',lambda:self.findOpen(True)),('F3',lambda:self.findStep(1)),('Shift+F3',lambda:self.findStep(-1)),
+        for key,fn in [('Ctrl+PgDown',lambda:self.turn(1)),('Ctrl+PgUp',lambda:self.turn(-1)),('Ctrl+B',lambda:self.applyStyle('bold')),('Ctrl+I',lambda:self.applyStyle('italic')),('Ctrl+U',lambda:self.applyStyle('underline')),('Ctrl+Shift+X',lambda:self.applyStyle('strike')),('Ctrl+O',self.openAnother),('Ctrl+S',self.saveAs),('Ctrl+Return',self.apply),('Esc',self.escapeAction),('Ctrl+F',lambda:self.findOpen(False)),('Ctrl+H',lambda:self.findOpen(True)),('F3',lambda:self.findStep(1)),('Shift+F3',lambda:self.findStep(-1)),
                        ('Ctrl+=',lambda:self.scale(1.25)),('Ctrl+-',lambda:self.scale(.8)),('F1',self.help),('Ctrl+/',self.help)]:
             a=QShortcut(QKeySequence(key),self);a.activated.connect(fn)
         self.setMode(0)
@@ -525,7 +860,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.bg.setCurrentText('AI 整框')
         self.preview()
     def _tickShimmer(self):
-        if not self.job:
+        if not self.job and not self.busy:
             self.shimmerTimer.stop();return
         self.shimmerPhase=(self.shimmerPhase+4)%100
         self.paper.update()
@@ -539,6 +874,8 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
                 try:self.pageCache.put(key,pix(self.doc[nxt],self.z*dpr))
                 except Exception:pass
     def keyPressEvent(self,e):
+        if e.key()==Qt.Key_Escape and self.cancelRead():
+            e.accept();return
         focus=QApplication.focusWidget()
         typing=isinstance(focus,(QPlainTextEdit,QLineEdit,QSpinBox,QDoubleSpinBox))
         if not typing and not e.isAutoRepeat():
@@ -549,6 +886,8 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             if not self.active and not self.busy and e.modifiers()==Qt.NoModifier and Qt.Key_1<=e.key()<=Qt.Key_8:
                 idx=e.key()-Qt.Key_1
                 if idx<len(self.modes):self.changeMode(idx);return
+        if self.active and not typing and (e.matches(QKeySequence.Undo) or e.matches(QKeySequence.Redo)):
+            self.undoEdit(-1 if e.matches(QKeySequence.Undo) else 1);return
         if not self.active:
             if e.matches(QKeySequence.Undo):self.history(-1);return
             if e.matches(QKeySequence.Redo):self.history(1);return
@@ -588,9 +927,11 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.shimmerTimer.stop();self.prefetchTimer.stop()
             if hasattr(self,'toast'):self.toast.stop()
             if self.journal:self.journal.close()
-    def choose(self):
+    def choose(self,images=False):
         if self.active or self.busy:return
-        path,_=QFileDialog.getOpenFileName(self,'打开 PDF 或图片',str(ROOT),'文档 (*.pdf *.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff)')
+        types='*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff'
+        path,_=QFileDialog.getOpenFileName(self,'打开图片改字' if images else '打开 PDF 或图片',str(ROOT),
+            f'图片 ({types})' if images else f'文档 (*.pdf {types});;图片 ({types});;PDF (*.pdf)')
         if path:self.start(path)
     def dragEnterEvent(self,e):
         if e.mimeData().hasUrls() and not self.busy:
@@ -619,12 +960,14 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
                 pix(d[0],.3)
             self.closeFind()
             self.pageCache.clear()
-            self.pages.clear();self.src=Path(path);self.saved=raw;self.back=[];self.forward=[]
+            faces.GLYPH_IMAGES.clear()
+            self.inkStates.clear()
+            self.pages.clear();self.src=Path(path);self.openedRaw=self.saved=raw;self.back=[];self.forward=[]
             if Path(path).resolve().parent!=ROOT.resolve():
                 stamps.record_recent(self.dataDir(),path)
             self.setMode(0);self.reset(raw,0)
             if self.journal:self.journal.clean()
-            self.status.setText('点文字直接修改，或拖入 PDF / 照片。Space 拖动画布 · 1–8 切工具 · F1 看快捷键。')
+            self.status.setText('点击图片上的文字，或拖框识别。Ctrl+S 按原尺寸另存图片。' if self.imageSize else '点文字直接修改，或拖入 PDF / 照片。Space 拖动画布 · 1–8 切工具 · F1 看快捷键。')
         except Exception as e:self.warn('打开失败，请检查文件。\n'+str(e))
     def reset(self,raw,i):
         self.clearTransient()
@@ -659,9 +1002,15 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
     def go(self,i):
         if i<0 or self.busy or self.active:return
         self.index=i;self.page=self.doc[i];self.cellRects=None;self.syncPage()
+        self.imageSize=image_size(self.page) if len(self.doc)==1 and self.src.suffix.lower()!='.pdf' else None
+        self.heading.setText('编辑图片' if self.imageSize else '编辑文档')
+        self.save.setText(' 另存图片' if self.imageSize else ' 另存 PDF')
+        self.idleSave.setText(' 另存图片副本' if self.imageSize else ' 另存 PDF 副本')
         self.lines=native(self.page);self.groups=paragraphs(self.lines,self.page);self.scanGroups=[]
         self.images=[Block(pdf.Rect(a['bbox'])&self.page.rect,kind='image') for a in self.page.get_image_info()]
-        self.ocr=[];self.paper.hover=None;self.thumbnail(i)
+        self.ocr=ink_session.source_rows(self.page,self.inkStates.get(id(self.raw),()),self.lines)
+        self.scanGroups=list(self.ocr)
+        self.paper.hover=None;self.thumbnail(i)
         # A filled table should not look like one long paragraph at low line spacing.
         if any(g.members for g in self.groups) and any(k in ('stroke-path','fill-path') for k,_ in self.page.get_bboxlog()):
             self.cellRects=cells.locate(self.page)
@@ -705,7 +1054,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.nextAction=fn
             self.status.setText('背景修复完成后将应用修改并切换。按 Esc 取消。')
     def changeMode(self,i):
-        for j,b in enumerate(self.modes):b.setChecked(j==self.mode)
+        for j,b in enumerate(self.modes):b.setChecked(j==self.mode or (self.mode==1 and j==0))
         self.finishThen(lambda:self.setMode(i))
     def openAnother(self):
         self.finishThen(self.choose)
@@ -745,10 +1094,39 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.finishThen(change)
 
     def togglePanel(self):
-        if not self.active:return
-        self.side.setVisible(not self.focusBtn.isChecked())
-        self.startTyping()
-        QTimer.singleShot(0,self.reveal)
+        hidden=self.focusBtn.isChecked()
+        self.side.setVisible(not hidden)
+        self.focusBtn.setText('显示右侧栏' if hidden else '只看纸面')
+        self.focusBtn.setToolTip('恢复常驻右侧编辑栏' if hidden else '隐藏右侧栏，专注看纸面')
+        if self.active:
+            self.startTyping()
+            QTimer.singleShot(0,self.reveal)
+    def updateIdlePanel(self):
+        if not hasattr(self,'idleTitle'):return
+        names=['改文字','改文字','框选改字','加文字','换图','改表格','移动对象','擦除区域']
+        guides=[
+            '点文字编辑，从空白处拖框选多段。上方可切换自动分段与单行编辑。\n\n拖动文本框左右/下缘手柄可手动拉宽或拉高，避免输入时提前换行。\n\nShift+Enter 强制换行。误触图片识别时按 Esc 取消。',
+            '拖框选择多个段落，保留各段的位置和样式。按 1 恢复常规选字。',
+            '在图片、扫描件、手写体或倾斜文字上按住左键拖出选区，本地 OCR 识别后即可替换。',
+            '在纸面任意位置拖出一个文本框，直接输入新文字。',
+            '点击已有图片直接替换，或在任意区域拖框覆盖新图片。',
+            '单击单元格直接改字，Tab 切换下一格；拖动内部分隔线可调整行高和列宽。',
+            '拖动文字块或独立图片调整位置，拖动图片四角等比缩放。',
+            '拖框选中水印、日期、污点或文字，使用本地 AI 纹理修复无痕擦除。',
+        ]
+        idx=min(self.mode,len(names)-1)
+        self.idleTitle.setText(names[idx])
+        if self.doc and hasattr(self,'page'):
+            r=self.page.rect
+            ocr_part=f' · {len(self.ocr)} 处图中文字' if self.ocr else ''
+            self.idleDoc.setText(f'第 {self.index+1} / {len(self.doc)} 页  ·  {r.width:.0f} × {r.height:.0f} pt\n本页含 {len(self.lines)} 行原文 · {len(self.images)} 张图片{ocr_part}')
+        else:
+            self.idleDoc.setText('打开 PDF 或照片即可开始编辑。')
+        if self.imageSize:
+            w,h=self.imageSize
+            self.idleDoc.setText(f'{w} × {h} 像素  ·  原尺寸另存')
+            guides[0]='点击图中文字直接修改，也可拖框识别多行。按 Esc 取消识别。\n\n按 Ctrl+S 另存为 PNG、JPG、WebP 或 PDF。建议用 PNG 保留清晰笔画。'
+        self.idleGuide.setText(guides[idx])
 
     def textHit(self):
         if self.mode==1 or (self.mode==0 and self.autoParagraph):
@@ -756,15 +1134,21 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         return self.lines+self.ocr
 
     def growEditor(self,*args):
-        if not self.active or self.active.cell is not None or not self.inline.isVisible():return
+        if not self.active or self.active.cell is not None or not self.inline.isVisible() or self.paper.boxDrag or self.layoutBlocked:return
+        if self.inline.mapped():
+            if self.inline.hasFocus():
+                p=self.inline.mapTo(self.mat,self.inline.cursorRect().center())
+                self.scroll.ensureVisible(p.x(),p.y(),26,42)
+            return
         count=max(1,self.inline.document().lineCount())
-        h=self.inline.fontMetrics().lineSpacing()*count+11
+        h=self.inline.fontMetrics().lineSpacing()*count+8
         y=self.inline.y()
-        minimum=round(self.active.box.height*self.z)+6
-        if self.active.kind=='add':minimum=self.inline.fontMetrics().height()+9
+        minimum=round(self.active.box.height*self.z)+4
+        if self.active.kind=='add':minimum=self.inline.fontMetrics().height()+8
         height=min(self.paper.height()-y,max(minimum,min(h,max(145,self.scroll.viewport().height()-45))))
         if self.inline.height()!=height:
             self.inline.resize(self.inline.width(),height)
+            self.paper.update()
         if self.inline.hasFocus():
             p=self.inline.mapTo(self.mat,self.inline.cursorRect().center())
             self.scroll.ensureVisible(p.x(),p.y(),26,42)
@@ -784,7 +1168,9 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         if end not in a.box+(-5,-5,5,5):return False
         self.begin(a,start)
         cur=self.inline.textCursor()
-        cur.setPosition(reading.offset(a,*end),QTextCursor.KeepAnchor)
+        pt=QPoint(round(end[0]*self.z),round(end[1]*self.z))
+        pos=self.inline.cursorForPosition(self.inline.viewport().mapFrom(self.paper,pt)).position() if self.inline.mapped() else reading.offset(a,*end)
+        cur.setPosition(pos,QTextCursor.KeepAnchor)
         self.inline.setTextCursor(cur)
         return True
 
@@ -800,26 +1186,31 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         j=current+direction
         if j<0 or j>=len(self.cellRects):
             self.finishThen(lambda:self.status.setText('已到表格边界。'));return
-        dest=self.cellRects[j]
-        self.finishThen(lambda:self.openCell(dest))
-    def openCell(self,r):
+        def reopen():
+            if self.cellRects is None:self.cellRects=cells.locate(self.page)
+            if self.cellRects and j<len(self.cellRects):self.openCell(self.cellRects[j])
+        self.finishThen(reopen)
+    def openCell(self,r,point=None):
         try:
             b=cells.block_at(r,self.lines)
+            if b.kind=='add' and self.ocr:b=cells.block_at(r,self.ocr)
             if b.kind=='add':
                 # Only request OCR when the inside of a cell has visible detail.
                 arr=render(self.page,2,r)[0]
                 if min(arr.shape[:2])>6:
                     core=arr[2:-2,2:-2].astype('float32')
                     if np.percentile(np.abs(core-np.median(core,axis=(0,1))),99.5)>40:
-                        self.read(area=r,cell=r);return
-            self.begin(b)
-            self.inline.selectAll()
+                        self.read(area=r,cell=r,click=point);return
+            self.begin(b,point)
+            if point is None:self.inline.selectAll()
         except Exception as e:self.warn(e)
     def turn(self,d):
         if not self.busy:self.navigate(min(len(self.doc)-1,max(0,self.index+d)))
     def controls(self):
         for w in [self.op,self.recentBtn,self.pages,self.pageNo,self.scan,self.findButton,self.pictureButton,self.manageButton,self.searchFrame,*self.modes]:w.setEnabled(not self.busy)
         self.syncPage()
+        self.restoreBtn.setEnabled(not self.busy and self.openedRaw is not None and
+                                   (self.raw is not self.openedRaw or bool(self.active)))
         self.undo.setEnabled(not self.busy and (bool(self.back) or bool(self.active)))
         self.redo.setEnabled(not self.busy and (bool(self.forward) or bool(self.active)))
         self.save.setEnabled(not self.busy)
@@ -828,7 +1219,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         name=self.src.name+('  *' if self.raw is not self.saved else '')
         self.state.setText('正在识别…' if self.busy else '编辑中' if self.active else '有未保存的修改' if self.raw is not self.saved else '就绪')
         self.title.setText(self.title.fontMetrics().elidedText(name,Qt.ElideMiddle,320))
-        self.setWindowTitle(name+'    —    纸上 PDF 编辑器 0.9')
+        self.setWindowTitle(name+'    —    纸上 PDF 编辑器 0.9.20')
     def redraw(self):
         self.z=min(self.z,12000/max(self.page.rect.height,self.page.rect.width))
         dpr=max(1,self.devicePixelRatioF())
@@ -843,7 +1234,9 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.mat.setFixedSize(self.paper.width()+48,self.paper.height()+48)
         self.zoom.setText(f'{self.z:.0%}');self.paper.update()
         self.prefetchTimer.start(180)
-        if self.active:self.queue();QTimer.singleShot(0,self.reveal)
+        if self.active:
+            self.makeEditBackdrop()
+            self.queue();QTimer.singleShot(0,self.reveal)
     def scale(self,k,anchor=None):
         if not self.doc:return
         old_z=self.z
@@ -863,18 +1256,45 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.z=new_z;self.redraw()
     def fit(self):
         self.scale((self.scroll.viewport().width()-62)/self.page.rect.width/self.z)
-    def updateTools(self):
-        self.autoBtn.setVisible(self.mode==0)
-        self.focusBtn.setVisible(self.active is not None and self.mode!=5)
+    def resizeEvent(self,event):
+        super().resizeEvent(event)
+        if hasattr(self,'toolsOnSecondRow'):self.fitTools()
+        if hasattr(self,'inkBar'):self.fitInspector()
+    def fitInspector(self):
+        compact=self.height()<760
+        short=compact and self.blurBtn.isChecked()
+        for w in (self.typing,self.proof,self.alignment):w.setVisible(not short)
+        self.box.setMinimumHeight(46 if compact else 65)
+        v=8 if compact else 18
+        self.editPanel.layout().setContentsMargins(18,v,18,v)
+        self.editPanel.layout().setSpacing(5 if compact else 11)
+        if self.height()<810 or self.blurBtn.isChecked():self.sample.hide()
+        elif self.active and self.inline.isVisible() and hasattr(self,'liveCrop') and not self.layoutBlocked:
+            self.sample.show()
+    def fitTools(self):
+        compact=self.width()<1220
+        if compact!=self.toolsOnSecondRow:
+            self.toolsOnSecondRow=compact
+            for widget in (self.formatBar,self.tableBar):
+                if compact:
+                    self.moreTools.addWidget(widget,0,Qt.AlignLeft)
+                else:
+                    self.toolsLayout.insertWidget(5,widget)
+        self.moreTools.parentWidget().setVisible(compact and (self.active is not None or self.mode==5))
         self.formatBar.setVisible(self.active is not None and self.mode!=5)
         self.tableBar.setVisible(self.mode==5)
+    def updateTools(self):
+        self.autoBtn.setVisible(self.mode==0)
+        self.focusBtn.setVisible(self.mode!=5)
+        self.fitTools()
         self.tableBar.setEnabled(bool(self.active and self.active.cell is not None and not self.busy))
+        self.updateIdlePanel()
     def setMode(self,i):
         self.stopColorPick()
         self.picture=None;self.picturePixmap=None;self.paper.unsetCursor();self.gesture.clear();self.mode=i;self.updateTools()
-        for j,b in enumerate(self.modes):b.setChecked(i==j)
+        for j,b in enumerate(self.modes):b.setChecked(i==j or (i==1 and j==0))
         self.status.setText(['单击一行文字修改。点击图片中的字可自动识别。','单击段落编辑，或拖框选择连续的多行文字。','拖框圈住图片里的字、手写体或倾斜字，四周留少量空白。','在页面上拖出新文字的位置。','点击原图或拖框换图。新图将居中裁切并覆盖选区。','单击单元格修改。','拖动文字块或独立图片，拖图片四角等比缩放。Esc 取消。','在纸面上拖框选定水印、污点、日期或文字，自动无痕擦除。'][i])
-        if i==0 and self.autoParagraph:self.status.setText('点正文连续编辑，拖选文字或点空白处输入。点击图片可识别文字。')
+        if i==0 and self.autoParagraph:self.status.setText('点正文编辑，拖选文字，从空白处拖框选多段。Shift+Enter 换行。')
         if i==5 and self.doc:self.showCells()
         self.paper.hover=None;self.paper.update()
     def hit(self,x,y):
@@ -882,6 +1302,12 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         if self.mode in (2,3,7):return None
         data=self.images if self.mode==4 else self.textHit()
         return min((b for b in data if (x,y) in b.box+(-1,-1,1,1)),key=lambda b:b.box.get_area(),default=None)
+    def textCell(self,x,y):
+        if self.mode not in (0,1):return None
+        if self.cellRects is None:
+            if not any(k in ('stroke-path','fill-path') for k,_ in self.page.get_bboxlog()):return None
+            self.cellRects=cells.locate(self.page)
+        return next((r for r in self.cellRects if (x,y) in r),None)
     def select(self,x,y,r=None):
         b=self.hit(x,y)
         if self.mode==7:
@@ -908,16 +1334,21 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             if not r:r=pdf.Rect(x,y,min(x+172,self.page.rect.width),min(y+25,self.page.rect.height))
             if r.width>4 and r.height>4:self.begin(Block(r,'',min(15,r.height*.9),kind='add'))
             return
-        if r is not None and self.mode==1:
-            ls=sorted([l for l in self.lines if (l.box&r).get_area()>.45*l.box.get_area()],key=lambda l:l.box.y0)
-            if ls:
-                from dataclasses import replace
-                united=pdf.Rect(ls[0].box)
-                for l in ls[1:]:united|=l.box
-                t=''.join(l.text+(' ' if l.text[-1:].isascii() else '') for l in ls).rstrip()
-                self.begin(replace(ls[0],box=united,areas=tuple(l.box for l in ls),text=t));return
+        if r is not None and self.mode==2:
+            from region_edit import native_region
+            region=native_region(self.lines,r,self.images)
+            if region:
+                self.begin(region);return
+        if r is not None and self.mode in (0,1):
+            lines=[l for l in self.lines if (l.box&r).get_area()>.45*l.box.get_area()]
+            if lines:
+                from paragraph_flow import selection
+                self.begin(selection(lines,self.groups));return
         if r is not None:self.read(area=r);return
         if b:self.begin(b,(x,y));return
+        cell=self.textCell(x,y)
+        if cell is not None:
+            self.openCell(cell,(x,y));return
         if self.mode==2:
             self.status.setText('按住鼠标左键，拖出矩形选中要修改的字。');return
         if self.mode==0 and not any((x,y) in a.box for a in self.images):
@@ -927,28 +1358,79 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
     def read(self,area=None,click=None,cell=None):
         if self.busy or self.active:return
         self.closeFind();self.busy=True;self.controls()
-        self.status.setText('正在本地识别文字，请稍候…')
+        self.status.setText('正在本地识别文字，按 Esc 取消')
         self.area=area;self.clickpoint=click;self.readCell=cell
+        if area:
+            self.ocrTarget=area
+            s_min=min(area.width,area.height)
+            sc=3.6 if s_min<28 else (2.8 if s_min<85 else 2.2)
+        elif click:
+            self.ocrTarget=pdf.Rect(click[0]-48,click[1]-20,click[0]+48,click[1]+20)&self.page.rect
+            sc=2.0
+        else:
+            self.ocrTarget=self.page.rect
+            sc=2.0
+        self.shimmerPhase=0;self.shimmerTimer.start()
+        self.paper.setCursor(Qt.BusyCursor);self.paper.update()
+        self.toastMsg('首次加载识别模型 · Esc 取消' if model.cache_info().currsize==0 else '正在本地识别文字 · Esc 取消',2400)
         try:
-            data=(*render(self.page,4 if area else 2.5,area),area or self.page.rect,bool(area))
+            data=(*render(self.page,sc,area),area or self.page.rect,bool(area))
             self.worker=Reader(data);self.worker.ready.connect(self.recognized);self.worker.start()
         except Exception as e:
-            self.busy=False;self.controls();self.warn(e)
+            self.busy=False;self.ocrTarget=None;self.shimmerTimer.stop();self.paper.unsetCursor();self.controls();self.paper.update();self.warn(e)
+    def waitReaders(self):
+        for reader in list(self.retiredReaders):reader.wait()
+    def readerEnded(self):
+        self.retiredReaders.discard(self.sender())
+    def cancelRead(self):
+        reader=getattr(self,'worker',None)
+        if not self.busy or not isinstance(reader,Reader):return False
+        self.worker=None
+        self.retiredReaders.add(reader)
+        reader.finished.connect(self.readerEnded,Qt.QueuedConnection)
+        reader.requestInterruption()
+        if reader.isFinished():self.retiredReaders.discard(reader)
+        self.busy=False;self.area=self.clickpoint=self.readCell=self.ocrTarget=None
+        if not self.job:self.shimmerTimer.stop()
+        self.paper.unsetCursor();self.controls();self.paper.update()
+        self.status.setText('已取消识别。');self.toastMsg('已取消识别',1000)
+        return True
     def recognized(self,blocks,error):
-        self.worker.wait();self.busy=False;self.controls()
-        if error:self.warn('识别失败，可重试或使用加文字。\n'+error);self.status.setText('未完成识别');return
+        if self.sender() is not None and self.sender() is not self.worker:return
+        if self.worker is None:return
+        self.worker.wait();self.worker=None;self.busy=False;self.ocrTarget=None
+        if not self.job:self.shimmerTimer.stop()
+        self.paper.unsetCursor();self.controls()
+        if error:self.warn('识别失败，可重试或使用加文字。\n'+error);self.status.setText('未完成识别');self.paper.update();return
+        if self.area and blocks:
+            from ocr_spacing import restore_spaces
+            blocks=[restore_spaces(self.page,line) for line in blocks]
         if self.readCell is not None:
             if not blocks:
                 self.warn('格内有图像，但未识别到文字。请用「框选改字」指定更小的范围。');return
             try:b=cells.block_at(self.readCell,blocks)
             except ValueError as e:self.warn(e);return
-            self.begin(b);self.inline.selectAll();return
+            self.begin(b,self.clickpoint)
+            if self.clickpoint is None:self.inline.selectAll()
+            return
         if self.area:
             r=self.area
             b=Block(r,'',min(16,r.height*.8),kind='ocr',score=0)
+            if len(blocks)>1 and all(abs(l.angle)<1.8 and '\n' not in l.text for l in blocks):
+                from region_edit import group
+                self.begin(group(blocks));return
             if blocks:
-                b=blocks[0];b.text='\n'.join(l.text for l in blocks)
+                from dataclasses import replace
+                b=replace(blocks[0],text='\n'.join(l.text for l in blocks))
                 if len(blocks)>1 or abs(getattr(b,'angle',0.))<1.8:
+                    offset=0;members=[]
+                    for l in blocks:
+                        members.append((offset,l.text,pdf.Rect(l.box)))
+                        offset+=len(l.text)+1
+                    if len(blocks)>1:b.members=tuple(members)
+                    else:b.region_lines=(blocks[0],)
+                    b.ink_offset+=max(0,b.box.x0-r.x0)
+                    if b.baseline:b.baseline+=max(0,b.box.y0-r.y0)
                     b.box=r;b.angle=0.;b.quad=()
                 else:
                     b.box=b.box|r
@@ -968,59 +1450,181 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             if b:self.begin(b,self.clickpoint);return
         self.status.setText(f'识别到 {len(self.ocr)} 处图中文字。点击虚线框修改，漏识别时可手动框选。')
     def trackSelection(self):
-        if not self.syncing and self.sender().textCursor().hasSelection():self.lastSurface=self.sender()
+        widget=self.sender()
+        if self.syncing or not widget.textCursor().hasSelection():return
+        self.lastSurface=widget
+        if (not self.active or not self.draftReady or not self.inkRecords
+                or self.active.text!=widget.toPlainText() or not self.unchanged()):return
+        cur=widget.textCursor()
+        span,old=ink_session.recall(self.inkRecords,self.originalRows,(cur.selectionStart(),cur.selectionEnd()))
+        self.scanMatch.selection=span if old and any(old.settings) else None
+        self.setInkTuning(old.settings if old else ink_session.ZERO,refresh=False)
+        # Loading existing values is navigation, not an edit.
+        self.draftNow=self.draftState()
+        if self.inkBar.isVisible():self.info.setText(self.inkHint())
     def inlineChanged(self):
         if not self.active or self.syncing:return
+        if self.inline.composing and self.inline.toPlainText()==self.box.toPlainText():return
         self.syncing=True
         try:text_format.sync(self.inline,self.box);self.lastSurface=self.inline
         finally:self.syncing=False
+        self._autoExpandSingleLine()
         self.queue()
+    def _autoExpandSingleLine(self):
+        """Allow single-line typing to continue horizontally instead of forcing premature wrap."""
+        if not self.active or self.active.members or self.active.cell is not None or self.active.kind=='add':return
+        if self._boxResized and not self.autoExpanded:return
+        txt=self.inline.toPlainText()
+        if '\n' in txt or not txt:return
+        if self.active.kind!='text':return
+        if self.active.source.startswith(('Type3 (','PaperOutline')):return
+        if any(faces.glyph_image(c) for c in self.active.text):return
+        if txt==self.active.text and getattr(self,'autoExpanded',False):
+            self.active.box=pdf.Rect(self._origBox)
+            self._boxResized=self.autoExpanded=False
+        if txt==self.active.text:return
+        metric=faces.measure_face(font(self.family.currentText()),self.activeResource)
+        needed_pt=metric.text_length(txt,fontsize=self.fontSize.value())
+        if needed_pt<=self.active.box.width+.25:return
+        if needed_pt<=metric.text_length(self.active.text,fontsize=self.fontSize.value())+.25:return
+        cur_w=self.active.box.width
+        max_x1=max(self.active.box.x1,min(self.page.rect.width-8.,getattr(self,'_freeRight',self.page.rect.width-12.)))
+        if needed_pt>cur_w-2. and self.active.box.x1<max_x1:
+            new_x1=min(max_x1,self.active.box.x0+needed_pt)
+            if new_x1>self.active.box.x1+0.5:
+                self.active.box=pdf.Rect(self.active.box.x0,self.active.box.y0,new_x1,self.active.box.y1)
+                self.autoExpanded=not self._boxResized or self.autoExpanded
+                self._boxResized=True
+                self.styleInline()
+                self.paper.update()
+    def expandedScan(self,rect=None):
+        # A larger envelope is spare room, not a new text origin.
+        b=self.active
+        if (not b or b.kind!='ocr' or not b.region_lines or b.cell is not None
+                or not self._origBox or self.alignment.currentIndex() or self.flow.currentIndex()
+                or abs(self.angleSpin.value())>=1.8):return False
+        if rect is None:
+            if not self._boxResized:return False
+            rect=b.box
+        return (rect+(-.01,-.01,.01,.01)).contains(self._origBox)
+    def resizeActiveBox(self,new_rect):
+        if not self.active:return
+        if self.expandedScan(new_rect) and self.inline.mapped():
+            self.liveFrame=pdf.Rect(new_rect)
+        elif not (self.paper.boxDrag and self.paper.boxDrag[0]=='move' and self.paper.dragPic is not None):
+            self.inline.setRows([])
+        self.autoExpanded=False
+        self.active.box=pdf.Rect(new_rect)
+        self._boxResized=True
+        self._freeRight=max(self._freeRight,new_rect.x1)
+        if self.paper.boxDrag:
+            self.inline.setGeometry(qr(self.active.box,self.z).toAlignedRect())
+            self.paper.update()
+        else:
+            self.styleInline();self.growEditor();self.paper.update()
+        self.status.setText(f'文本框尺寸  宽 {new_rect.width:.1f} × 高 {new_rect.height:.1f} pt　松开应用。')
+    def makeEditBackdrop(self):
+        """Render a clean page backdrop with ONLY the active text erased for transparent WYSIWYG editing."""
+        if not self.active or not self.doc:
+            self.editBackdrop=None;return
+        source=self.sourceBlock()
+        if self.active.kind=='add' or len(self.active.region_lines)>1:
+            self.editBackdrop=self.base;return
+        try:
+            dpr=max(1,self.devicePixelRatioF())
+            with pdf.open() as d:
+                d.insert_pdf(self.doc,from_page=self.index,to_page=self.index)
+                p=d[0]
+                if self.active.kind=='text':
+                    erase_text_clean(p,source)
+                elif self.active.kind=='ocr':
+                    if any((source.box & pdf.Rect(w[:4])).get_area()>0 for w in p.get_text('words')):
+                        erase_text(p,source)
+                    patch=self.patches.get(self.patchKey())
+                    if patch is not None:
+                        p.insert_image(source.box,stream=patch[0],keep_proportion=False)
+                    else:
+                        repair(p,source.box,'快速修补')
+                self.editBackdrop=pix(p,self.z*dpr)
+        except Exception:
+            self.editBackdrop=self.base
     def sideChanged(self):
         if self.syncing or not self.active:return
         self.syncing=True
         try:text_format.sync(self.box,self.inline);self.lastSurface=self.box
         finally:self.syncing=False
+        self._autoExpandSingleLine()
         self.queue()
     def styleInline(self):
         if not self.active:return
         family=self.family.currentText()
-        qfont=QFont(font(family).name.removesuffix(' Regular').removesuffix(' Bold').removesuffix(' Italic').removesuffix(' Bold'))
-        qfont.setBold('Bold' in font(family).name)
-        qfont.setItalic('Italic' in font(family).name)
-        px=max(12,min(200,round(self.fontSize.value()*self.z)))
+        base_qt=font(family).name.removesuffix(' Regular').removesuffix(' Bold').removesuffix(' Italic').removesuffix(' Bold')
+        is_bold=('Bold' in font(family).name) or (self.active.kind=='text' and family==self.active.family and any(k in self.active.source.lower() for k in ('bold','semibold','demi','heavy','black')))
+        is_italic=('Italic' in font(family).name) or (self.active.kind=='text' and family==self.active.family and ('italic' in self.active.source.lower() or 'oblique' in self.active.source.lower()))
+        use_pdf_font=(self.active.kind=='text' and family==self.active.family and getattr(self,'activeQtFont',None))
+        if use_pdf_font:
+            qfont=QFont()
+            qfont.setFamilies([self.activeQtFont,base_qt])
+            css_fam=f'"{self.activeQtFont}","{base_qt}"'
+        else:
+            qfont=QFont(base_qt)
+            css_fam=f'"{base_qt}"'
+        qfont.setBold(is_bold)
+        qfont.setItalic(is_italic)
+        exact_px=max(6.0,min(200.0,self.fontSize.value()*self.z))
+        px=max(6,round(exact_px))
         qfont.setPixelSize(px)
         if self.inline.font()!=qfont:self.inline.setFont(qfont)
-        # Softly translucent inline box on OCR blocks so surrounding texture remains visible.
-        dark=QColor(f'#{self.color:06x}').lightnessF()>.63
-        if self.active.kind=='ocr':
-            background='rgba(38,52,44,212)' if dark else 'rgba(255,254,249,212)'
-        else:
-            background='#26342c' if dark else '#fffef9'
-        self.inline.setStyleSheet(f'QPlainTextEdit#inline{{border:1px solid #288646;border-radius:2px;background:{background};padding:0;color:#{self.color:06x};font-size:{px}px;font-family:"{qfont.family()}";font-weight:{700 if qfont.bold() else 400};font-style:{"italic" if qfont.italic() else "normal"};}}')
-        if self.active.members and px>=12:
-            delta=self.fontSize.value()*self.z-px
+        self.inline.document().setDefaultFont(qfont)
+        self.inline.setAttribute(Qt.WA_TranslucentBackground,True)
+        self.inline.viewport().setAutoFillBackground(False)
+        self.inline.setFrameShape(QFrame.NoFrame)
+        self.inline.setStyleSheet(
+            f'QPlainTextEdit#inline{{border:none;background:transparent;padding:0;color:#{self.color:06x};'
+            f'font-size:{px}px;font-family:{css_fam};font-weight:{700 if is_bold else 400};'
+            f'font-style:{"italic" if is_italic else "normal"};}}'
+            f'QPlainTextEdit#inline > QWidget#qt_scrollarea_viewport{{background:transparent;}}'
+        )
+        if self.inline.mapped():
+            self.placeOnSheet();return
+        if self.active.members and px>=10:
+            delta=exact_px-px
             if abs(delta)<1:
                 qfont.setLetterSpacing(QFont.AbsoluteSpacing,delta)
                 self.inline.document().setDefaultFont(qfont)
         r=qr(self.active.box,self.z)
-        x=max(0,round(r.x())-3)
+        x=max(0,round(r.x())-2)
         metrics=QFontMetrics(qfont)
         line=metrics.height()
         baseline=self.active.baseline or self.active.size*.84
-        y=max(0,round(r.top()+baseline*self.z)-metrics.ascent()-3)
-        width=max(55,round(r.width())+10)
-        if self.active.kind=='text' and len(self.active.areas)==1:
-            width=max(width,metrics.horizontalAdvance(self.active.text)+11)
+        y=max(0,round(r.top()+baseline*self.z)-metrics.ascent()-2)
+        width=max(32,round(r.width())+10)
+        if not self.active.members and len(self.active.areas)<=1 and '\n' not in self.inline.toPlainText():
+            width=max(24,round(r.width())+4)
         width=min(width,self.paper.width()-x)
         count=min(6,max(1,len(self.active.areas),self.box.document().blockCount()))
-        height=min(self.paper.height()-y,max(round(r.height())+8,min(320,line*count+8)))
+        if not self.active.members and len(self.active.areas)<=1 and '\n' not in self.inline.toPlainText() and not self._boxResized:
+            height=min(self.paper.height()-y,max(round(r.height())+4,line+4))
+        else:
+            height=min(self.paper.height()-y,max(round(r.height())+6,min(320,line*count+6)))
         if self.active.cell is not None:
             cell=qr(self.active.cell,self.z).toAlignedRect().adjusted(3,3,-3,-3).intersected(self.paper.rect())
             x,y,width,height=cell.getRect()
         if self.active.kind=='add' and self.active.cell is None:
-            height=min(self.paper.height()-y,line+12)
+            height=min(self.paper.height()-y,max(round(r.height())+4,line+10))
         self.inline.setGeometry(x,y,width,height)
         self.inline.ensureCursorVisible()
+    def placeOnSheet(self):
+        q=qr(self.liveFrame,self.z).toAlignedRect().intersected(self.paper.rect())
+        self.inline.setGeometry(q)
+        self.inline.viewport().update()
+        self.paper.update()
+    def chooseLayout(self):
+        if not self.active:return
+        import layout_choices
+        if self.timer.isActive():
+            self.timer.stop();self.preview()
+        layout_choices.choose(self)
     def proofreading(self):
         if not self.active:return
         self.inline.hide();self.sample.hide()
@@ -1038,7 +1642,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         if point:
             pt=QPoint(round(point[0]*self.z),round(point[1]*self.z))
             cur=self.inline.cursorForPosition(self.inline.viewport().mapFrom(self.paper,pt))
-            if self.active.members and self.inline.toPlainText()==self.active.text:
+            if not self.inline.mapped() and self.active.members and self.inline.toPlainText()==self.active.text:
                 cur.setPosition(reading.offset(self.active,*point))
             self.inline.setTextCursor(cur)
         elif not self.active.text:
@@ -1054,10 +1658,18 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             if e.type()==QEvent.MouseButtonPress:
                 self.proofreading();return True
         if e.type()==QEvent.FocusIn and obj in (getattr(self,'inline',None),getattr(self,'box',None)):self.lastSurface=obj
-        if e.type()==QEvent.KeyPress and self.active and e.key()==Qt.Key_B and e.modifiers()==Qt.ControlModifier:
-            self.applyStyle('bold');return True
-        if obj in (getattr(self,'inline',None),getattr(self,'box',None)) and self.active and e.type()==QEvent.KeyPress and e.matches(QKeySequence.Undo) and self.unchanged() and not obj.document().isUndoAvailable() and self.back:
-            self.cancel();self.history(-1);return True
+        if e.type()==QEvent.KeyPress and self.active and obj in (self.box,self.inline):
+            if e.modifiers()==Qt.ControlModifier and e.key() in (Qt.Key_B,Qt.Key_I,Qt.Key_U):
+                self.applyStyle({Qt.Key_B:'bold',Qt.Key_I:'italic',Qt.Key_U:'underline'}[e.key()]);return True
+            if e.modifiers()==(Qt.ControlModifier|Qt.ShiftModifier) and e.key()==Qt.Key_X:
+                self.applyStyle('strike');return True
+        if self.active and obj in (self.inline,self.box) and e.type()==QEvent.KeyPress:
+            if e.matches(QKeySequence.Undo) or e.matches(QKeySequence.Redo):
+                self.undoEdit(-1 if e.matches(QKeySequence.Undo) else 1)
+                return True
+            self.captureDraft()
+            if e.key() in (Qt.Key_Return,Qt.Key_Enter) and e.modifiers()==Qt.ShiftModifier:
+                obj.insertPlainText('\n');return True
         if obj in (getattr(self,'inline',None),getattr(self,'box',None)) and self.active and e.type()==QEvent.KeyPress:
             if self.active.cell is not None and e.key() in (Qt.Key_Tab,Qt.Key_Backtab):
                 self.stepCell(-1 if (e.key()==Qt.Key_Backtab or e.modifiers()&Qt.ShiftModifier) else 1);return True
@@ -1070,17 +1682,24 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
                 self.apply();return True
         return super().eventFilter(obj,e)
     def hideTyping(self):
+        if self.paper.boxDrag is not None or getattr(self,"choosingInk",False):return
+        if self.sideStack.currentWidget() is self.matchPanel:return
         if self.active and self.side.isVisible() and not self.inline.hasFocus() and not QApplication.activePopupWidget():
             self.inline.hide();self.sample.hide()
     def paperClick(self,x,y):
         if self.active and self.active.cell is not None:
             current=self.active.cell
             cell=self.hit(x,y)
+            if self.mode!=5:
+                if (x,y) in self.report.get('cell',current):self.startTyping((x,y))
+                elif cell or self.textCell(x,y) is not None:self.finishThen(lambda:self.select(x,y))
+                else:self.finishThen(lambda:None)
+                return
             if (x,y) in current:self.startTyping((x,y))
-            elif cell:self.finishThen(lambda:self.openCell(cell.box))
+            elif cell:self.finishThen(lambda:self.openCell(self.hit(x,y).box) if self.hit(x,y) else None)
             else:self.finishThen(lambda:None)
             return
-        if self.active and (x,y) in self.active.box:
+        if self.active and (x,y) in (self.liveFrame if self.inline.mapped() else self.active.box):
             self.startTyping((x,y));return
         switch=self.hit(x,y) if self.mode in (0,1) else None
         def reopen():
@@ -1089,11 +1708,82 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
                 if b:self.begin(b,(x,y))
         self.finishThen(reopen)
     def begin(self,b,point=None):
+        scan_preview.reset(self)
+        from dataclasses import replace as dc_replace
+        import typeset
+        if b.kind=='text' and b.members and not b.region_lines and not b.sections and self.images:
+            # A scan with an invisible, searchable prefix must never be erased
+            # as ordinary PDF text. Preserve each unchanged visual line.
+            hidden=[pdf.Rect(s['bbox']) for g in self.page.get_text('dict',flags=0,clip=b.box+(-2,-2,2,2))['blocks']
+                    for line in g.get('lines',[]) for s in line['spans'] if not s.get('alpha',255)]
+            if any(a.intersects(b.box) for a in hidden):
+                parts=[next((l for l in self.lines if l.box==r),None) for _,_,r in b.members]
+                if all(parts):
+                    parts=[dc_replace(l,kind='ocr') if any(a.intersects(l.box) for a in hidden) else l for l in parts]
+                    b=dc_replace(region_edit.group(parts),kind='ocr')
+        if b.kind=='text' and not b.members and b.source.startswith('PaperScan:'):
+            b=dc_replace(b,kind='ocr')
+        if b.kind=='ocr' and b.members and not b.region_lines and b.cell is None and self.ocr:
+            lines=[next((l for l in self.ocr if l.box==r),None) for _,_,r in b.members]
+            if all(lines):b=region_edit.group(lines)
+        if b.kind=='ocr' and b.cell is None and self.mode in (0,1,2) and abs(b.angle)<1.8:
+            if self.cellRects is None:self.cellRects=cells.locate(self.page)
+            hit=next((c for c in self.cellRects if c.contains(b.box)),None)
+            if hit is not None and not any(cells.inside(hit,l) for l in self.lines):
+                source=self.ocr if point is not None and self.ocr else b.region_lines or (b,)
+                if any(cells.inside(hit,l) for l in source):
+                    try:b=cells.block_at(hit,source)
+                    except ValueError:pass
+        if point is not None and b.kind=='text' and b.cell is None:
+            cell=self.textCell(*point)
+            if cell is not None and cells.inside(cell,b):
+                try:b=cells.block_at(cell,self.lines)
+                except ValueError:pass  # crossing a border is not a reliable cell hit
+        self.restoreRedo=False
+        self.draftReady=False
         self.closeFind()
         self.paper.unsetCursor()
         self.gesture.edge=None
         self.request+=1;self.patches={};self.report={};self.pending=''
-        self.active=b;self.previewPic=self.base;self.side.setVisible(self.mode==5 or not self.focusBtn.isChecked());self.controls()
+        if (b.kind=='ocr' and not b.region_lines and not b.members and b.cell is None
+                and b.text.strip() and abs(b.angle)<1.8):
+            b=dc_replace(b,region_lines=(b,))
+        self.layoutBlocked=False
+        self.scanMatch=scan_match.Collection()
+        self._origBox=pdf.Rect(b.box);self._boxResized=self.autoExpanded=False
+        self.liveFrame=pdf.Rect(b.cell or b.box);self.inline.setRows([])
+        self.inline.composing=False;self.inline.preedit='';self.inline.dragging=False
+        self.inkRecords=ink_session.active_records(self.page,self.inkStates.get(id(self.raw),())) if b.kind=='ocr' else ()
+        source=self.page
+        copy=None
+        try:
+            overlays=[r for r in self.inkRecords if r.original and any(b.box.intersects(line.box) for line in r.original)]
+            if overlays:
+                copy=pdf.open(stream=self.raw,filetype='pdf')
+                source=copy[self.index]
+                for r in overlays:r.remove(source)
+            self.scanMatch.records=self.inkRecords
+            b=self.scanMatch.fit(source,b)
+            self.originalRows=paper_text.positions(source,b) if b.text and b.cell is None and abs(b.angle)<1.8 else []
+        finally:
+            if copy:copy.close()
+        if b.kind=='ocr' and b.cell is not None and b.text.strip():
+            self.originalRows=paper_text.positions(self.page,b)
+        if b.kind=='text' and b.cell is not None:
+            self.originalRows=paper_text.preview_rows(self.page,b.cell,b.text,len(b.areas))
+        try:self.activeResource=faces.original_codes(self.page,b) if b.kind=='text' else None
+        except Exception:self.activeResource=None
+        self.active=dc_replace(b,box=pdf.Rect(b.box))
+        try:
+            safe,_=typeset.space(self.page,self.active)
+            self._freeRight=max(self.active.box.x1,safe.x1)
+        except Exception:
+            self._freeRight=self.active.box.x1
+        self.activeQtFont=faces.extract_qt_font(self.page,self.active) if self.active.kind=='text' else None
+        self.previewPic=self.base
+        self.makeEditBackdrop()
+        self.sideStack.setCurrentIndex(1)
+        self.side.setVisible(self.mode==5 or not self.focusBtn.isChecked());self.controls()
         self.kind.setText('编辑单元格' if b.cell is not None else {'add':'添加文字','text':'编辑原文','ocr':'图中文字'}[b.kind])
         if b.kind=='ocr':
             tilt_note=f'倾斜 {b.angle:+.1f}°  ·  ' if abs(getattr(b,'angle',0.))>=1.8 else ''
@@ -1103,10 +1793,12 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         if b.members:
             self.kind.setText('扫描段落' if b.kind=='ocr' else '编辑段落')
             self.hint.setText(f'识别到 {len(b.members)} 行 · {b.family}　回车换行，Ctrl+Enter 应用。')
+            if b.region_lines:self.hint.setText('保留原行，右侧放不下时在空白处换行。Shift+Enter 手动换行。' if b.kind=='ocr' else '保留换行，只更新改过的行。增删换行将重新排版。')
         self.syncing=True;self.sample.hide()
         try:
             for editor in (self.box,self.inline):text_format.initialize(editor,b)
         finally:self.syncing=False
+        self.color=b.color
         self.initialStyles=text_format.styles(self.box)
         self.lastSurface=self.inline
         self.family.setCurrentText(b.family)
@@ -1116,17 +1808,39 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.angleSpin.setValue(float(getattr(b,'angle',0.)))
             self.blendCheck.setChecked(False)
         self.flow.setVisible(b.cell is None);self.flowTitle.setVisible(b.cell is None)
-        self.cellFit.setVisible(b.cell is not None)
+        self.cellFit.setText('格内自动排版');self.cellFit.setVisible(b.cell is not None)
+        self.flow.view().setRowHidden(5,True)
+        self.flow.view().setRowHidden(4,b.kind!='text' or bool(b.region_lines))
+        self.proof.setText('查看排版' if b.kind=='ocr' or b.region_lines else '排版方案')
         if b.cell is not None:
-            self.hint.setText('Tab 换格，Shift+Tab 返回。上方可增删行列，表格外框保持不变。')
+            if b.kind=='ocr':
+                self.kind.setText('扫描单元格')
+                self.hint.setText('保留原表格线，格内自动换行，放不下时缩小字号。Tab 换格。')
+            else:self.hint.setText('格内自动换行，Tab 换格。空间不足时可在「排版方案」借用相邻行高。')
         self.bg.setVisible(b.kind=='ocr');self.bgLabel.setVisible(b.kind=='ocr')
         self.ocrTuneRow.setVisible(b.kind=='ocr' and b.cell is None)
         self.status.setText('Tab 换格，回车应用，Esc 取消。' if b.cell else '直接输入，切换工具或页面时自动应用。Esc 取消。')
         if b.members or (b.kind=='add' and b.cell is None) or self.mode==1:
             self.status.setText('可跨行选择和输入。回车换行，Ctrl+Enter 应用，Esc 取消。')
+        if b.cell is None and abs(b.angle)<1.8:
+            self.status.setText('拖绿色手柄或虚线移动，拖白色方块调大小。Ctrl+Enter 应用，Esc 取消。')
+        self.inline.setRows(self.originalRows)
+        self.updateFormatButtons()
+        self.matchButton.setVisible(bool(self.scanMatch.primary))
+        span,record=ink_session.recall(self.inkRecords,self.originalRows)
+        self.priorInk=span or self.scanMatch.prior_range(self.page,b,self.originalRows)
+        self.canTune=bool(self.scanMatch.primary or self.priorInk or
+                          (b.kind=='ocr' and self.originalRows and b.cell is None and abs(b.angle)<1.8))
+        self.blurBtn.setVisible(self.canTune)
+        self.blurBtn.setChecked(False)
+        self.scanMatch.selection=span if record and any(record.settings) else None
+        self.setInkTuning(record.settings if record else ink_session.ZERO,refresh=False)
         self.queue();self.paper.update()
         self.startTyping(point)
         if point is None and b.text:self.inline.moveCursor(QTextCursor.End)
+        self.draftReady=True
+        self.draftBack=[];self.draftForward=[]
+        self.draftNow=self.draftState()
         QTimer.singleShot(0,self.reveal)
     def wheelEvent(self,e):
         if e.modifiers() & Qt.ControlModifier:
@@ -1145,20 +1859,35 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
     def setColor(self,c):
         self.color=int(c);self.col.setText(f'#{self.color:06X}')
         self.col.setStyleSheet(f'border-bottom:4px solid #{self.color:06x}')
-    def colorDialog(self):
-        if self.selectionEditor().textCursor().hasSelection():
-            self.applyStyle('color');return
-        col=QColorDialog.getColor(QColor(f'#{self.color:06X}'),self,'文字颜色')
-        if col.isValid():self.setColor(col.rgb()&0xffffff);self.queue()
+        if self.active and self.inline.isVisible():self.styleInline()
     def patchKey(self):
         return self.request,self.bg.currentText()
+    def keepLines(self):
+        return region_edit.keeps_lines(self.active,self.box.toPlainText(),self.flow.currentText(),
+                                       self._boxResized and not self.expandedScan(),self.alignment.currentIndex(),self.angleSpin.value())
     def getPatch(self,nextAction):
+        if self.retuning():return True
         if self.active.kind!='ocr' or self.bg.currentText() not in ('智能修复','AI 笔画','AI 整框','AI 精细'):return True
         key=self.patchKey()
+        target=self.sourceBlock()
+        if self.keepLines():
+            # Reuse a clean background per original line. Never run LaMa on the GUI thread.
+            changes=region_edit.changes(self.active,self.box.toPlainText(),self.family.currentText(),
+                    self.fontSize.value(),*(self.inkPreview or (self.color,text_format.styles(self.box))),self.blendCheck.isChecked())
+            for i,old,new,style,face,pt,ink,original in changes:
+                if old.source.startswith("PaperScan:") and region_edit.scan_suffix.eligible(old,new,style,face,pt,ink,self.flow.currentText(),
+                                                   self.blendCheck.isChecked()):continue
+                if region_edit.line_tail.eligible(old,new,style,face,pt,ink,self.flow.currentText(),
+                                                  self.blendCheck.isChecked()) is not None:continue
+                if old.kind!='ocr' or key+(i,) in self.patches:continue
+                if original and key[1]=='智能修复' and region_edit.dot_box(self.page,old,new) is not None:continue
+                key=key+(i,);target=old
+                break
+            else:return True
         if key in self.patches:return True
         if nextAction:self.pending=nextAction
         if not self.job:
-            self.job=Inpaint(key,restore.prepare(self.page,self.active,self.bg.currentText()))
+            self.job=Inpaint(key,restore.prepare(self.page,target,self.bg.currentText()))
             self.job.ready.connect(self.gotPatch);self.job.start()
             self.shimmerPhase=0;self.shimmerTimer.start()
         self.info.setText('本地修复中，可继续输入…' if not self.pending else '正在修复背景，完成后应用…')
@@ -1172,7 +1901,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.pending=''
             QTimer.singleShot(0,self.close)
         if not self.active:return
-        if key!=self.patchKey():
+        if key[:2]!=self.patchKey():
             self.preview();return
         if error:
             self.pending=''
@@ -1181,6 +1910,8 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.status.setToolTip(error)
             return
         self.patches[key]=patch
+        if self.active.region_lines and not self.getPatch(self.pending):return
+        self.makeEditBackdrop()
         action=self.pending;self.pending=''
         self.status.setText(patch[1]+'已完成。按住右侧按钮可对比原稿。')
         self.timer.stop()
@@ -1190,47 +1921,213 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         elif action=='save':self.saveAs()
         elif action=='apply':self.apply()
         else:self.preview()
+    def inkHint(self):
+        if self.currentInk() and any(self.scanMatch.tuning):return '已载入上次微调，可继续调整或恢复自动。'
+        if self.priorInk:return '选字后拖动，未选时调整上次补字。'
+        if self.active.cell is not None:return '输入或替换文字后拖动滑块。'
+        return '选中文字后拖动滑块，或先输入新字。'
+
+    def showInkControls(self,opened):
+        self.inkBar.setVisible(opened)
+        if opened and self.unchanged():self.info.setText(self.inkHint())
+        self.info.setMaximumHeight(50 if opened else 16777215)
+        self.hint.setVisible(not opened)
+        self.fitInspector()
+        self.ocrTuneRow.setVisible(bool(not opened and self.active and
+                                      self.active.kind=='ocr' and self.active.cell is None))
+
+    def setInkTuning(self,values,refresh=True):
+        if not self.active or not self.scanMatch:return
+        if not isinstance(values,(list,tuple)) or len(values)!=3 or not all(type(v)==int for v in values):
+            values=(0,0,0)
+        for knob,v in zip(self.inkSliders,values):
+            with QSignalBlocker(knob):knob.setValue(v)
+        self.inkChanged(refresh=refresh)
+
+    def inkChanged(self,*_,refresh=True):
+        if not self.active or not self.scanMatch:return
+        values=tuple(k.value() for k in self.inkSliders)
+        for i,(v,out) in enumerate(zip(values,self.inkValues)):
+            out.setText(f'{v:+d}' if i!=2 and v else (f'{100+v}%' if i==2 else '0'))
+        self.autoInk.setEnabled(any(values))
+        self.blurBtn.setText('模糊度 / 粗细' if not any(values) else '模糊度 / 粗细 ✓')
+        self.scanMatch.tuning=values
+        if not any(values) and not self.currentInk():self.scanMatch.selection=None
+        if refresh:
+            if (any(values) or self.currentInk()) and self.active.text==self.box.toPlainText() and self.active.cell is None:
+                cursor=self.selectionEditor().textCursor()
+                if cursor.hasSelection():
+                    self.scanMatch.selection=(cursor.selectionStart(),cursor.selectionEnd())
+                elif not self.scanMatch.selection:self.scanMatch.selection=self.priorInk
+            self.pending=''
+            self.queue()
+            if self.timer.remainingTime()>38:self.timer.start(38)
+
     def queue(self,*_):
         if self.active:
+            if getattr(self,"canTune",False):
+                enabled=(self.family.currentText()==self.active.family and self.color==self.active.color
+                         and not self.alignment.currentIndex() and abs(self.angleSpin.value())<1.8
+                         and abs(self.fontSize.value()-self.active.size)<.051
+                         and not self.blendCheck.isChecked() and (not self._boxResized or self.expandedScan()))
+                self.matchButton.setEnabled(bool(enabled))
+                self.matchButton.setToolTip('点击比较新增字的字体' if enabled else '请先恢复原字号、字体、颜色、角度和对齐，关闭整行质感融合。')
+                self.blurBtn.setEnabled(bool(enabled))
+                self.blurBtn.setToolTip('选中文字微调清晰度、笔画粗细和字面大小' if enabled else self.matchButton.toolTip())
+                if not enabled:self.blurBtn.setChecked(False)
+                if self.sideStack.currentWidget() is self.matchPanel:
+                    if enabled:self.matchPanel.refresh()
+                    else:self.sideStack.setCurrentWidget(self.editPanel)
+            if self.scanMatch.selection and self.active.text!=self.box.toPlainText():
+                if self.currentInk():self.setInkTuning(ink_session.ZERO,refresh=False)
+                self.scanMatch.selection=None
+            self.captureDraft()
+            self.scanDraft=None
+            self.layoutBlocked=False
             if self.journal:self.journal.schedule()
             if self.sender() in (self.alignment,self.bg,self.inline,self.box,self.fontSize,self.family,self.flow,self.angleSpin,self.blendCheck):
                 self.pending=''
-            if self.inline.isVisible() and self.sender() is not self.inline:
+            if self.unchanged():
+                self.liveFrame=pdf.Rect(self.active.cell or self.active.box)
+                self.inline.setRows(self.originalRows);self.pic=self.previewPic=self.base
+            elif scan_preview.prepare(self):pass
+            elif (self.active.region_lines or self.active.cell is not None) and (not self._boxResized or self.expandedScan()) and self.inline.mapped():
+                # Hold the last exact preview until the updated PDF is rendered.
+                pass
+            elif not (self.inline.mapped() and (self.active.kind=='text' or
+                      (self.active.kind=='ocr' and self.patchKey() in self.patches))
+                      and self.box.document().characterCount()<1600 and self.pic is self.previewPic):
+                self.inline.setRows([])
+            if self.inline.isVisible():
                 self.styleInline()
                 self.growEditor()
             self.report={}
-            self.timer.start(180 if self.box.document().characterCount()<1600 else 450);self.applyBtn.setEnabled(True);self.info.setText('正在计算排版…')
+            delay=40 if self.active.region_lines or self.active.kind=='text' or self.patchKey() in self.patches else 180
+            if self.box.document().characterCount()>=1600:delay=450
+            if self.active.region_lines and self.box.toPlainText().endswith(' '):delay=0
+            # Under continuous typing do not postpone the preview indefinitely.
+            if self.scanDraft:self.timer.start(135)
+            elif not self.timer.isActive() or self.timer.remainingTime()>delay or delay>=450:self.timer.start(delay)
+            self.applyBtn.setEnabled(True)
+            if not self.inkBar.isVisible():self.info.setText('正在计算排版…')
+    def sourceBlock(self):
+        if self._boxResized and self.active.kind!='add':
+            from dataclasses import replace
+            return replace(self.active,box=pdf.Rect(self._origBox))
+        return self.active
     def args(self):
-        return (self.active,self.box.toPlainText(),self.family.currentText(),self.fontSize.value(),self.color,self.flow.currentText(),self.bg.currentText(),self.patches.get(self.patchKey()))
+        key=self.patchKey()
+        patch=self.patches.get(key)
+        if self.active.kind=='ocr' and self.keepLines():
+            patch={k[2]:v for k,v in self.patches.items() if len(k)==3 and k[:2]==key}
+        return (self.sourceBlock(),self.box.toPlainText(),self.family.currentText(),self.fontSize.value(),self.color,self.flow.currentText(),self.bg.currentText(),patch)
     def editExtras(self):
+        extra={'custom_box':bool(self._boxResized and not self.autoExpanded and not self.expandedScan())}
+        extra['allow_continuation']=self.flow.currentText()=='自动续页'
+        if extra['custom_box']:extra['target_box']=pdf.Rect(self.active.box)
+        if (self.active.kind=='ocr' and self.scanMatch.samples and not extra['custom_box']
+                and self.inkPreview is None
+                and not self.alignment.currentIndex() and not self.blendCheck.isChecked()
+                and self.family.currentText()==self.active.family and self.color==self.active.color
+                and abs(self.angleSpin.value())<1.8):
+            extra['scan_match']=self.scanMatch
         if self.active and self.active.kind=='ocr' and self.active.cell is None:
-            return {'angle':self.angleSpin.value(),'blend':self.blendCheck.isChecked()}
-        return {}
+            extra.update({'angle':self.angleSpin.value(),'blend':self.blendCheck.isChecked()})
+        return extra
     def preview(self):
         if not self.active:return
-        if self.unchanged():
+        self.layoutBlocked=False
+        if self.unchanged() and self.inkPreview is None:
             self.pic=self.previewPic=self.base
             self.showSample()
-            self.info.setText('尚未修改。可在纸面或右侧输入。')
+            self.info.setText(self.inkHint() if self.blurBtn.isChecked() or any(self.scanMatch.tuning) else '尚未修改。可在纸面或右侧输入。')
             self.applyBtn.setEnabled(True);self.paper.update()
             return
         try:
             if not self.getPatch(''):return
             self.report={}
-            with pdf.open() as d:
-                d.insert_pdf(self.doc,from_page=self.index,to_page=self.index)
-                sz,n=edit(d,0,*self.args(),report=self.report,styles=text_format.styles(self.box),alignment=(None,'left','center','right')[self.alignment.currentIndex()],**self.editExtras())
-                self.previewPic=pix(d[0],self.z*max(1,self.devicePixelRatioF()))
+            self.scanDraft=None
+            if self.retuning():
+                with pdf.open(stream=self.raw,filetype='pdf') as d:
+                    ink_session.tune(d[self.index],self.scanMatch,self.originalRows,self.currentInk(),self.active)
+                    self.previewPic=pix(d[self.index],self.z*max(1,self.devicePixelRatioF()))
+                self.inline.setRows(self.originalRows)
+                self.pic=self.base if self.compare else self.previewPic
+                self.showSample()
+                self.info.setText('正在微调所选字迹，保持原有字距。')
+                self.applyBtn.setEnabled(True);self.paper.update()
+                return
+            # The session tracks original PDF stream IDs. insert_pdf renumbers them.
+            full=bool(self.inkRecords and self.active.kind=='ocr' and any(
+                r.source.startswith('PaperScan:') for r in self.active.region_lines or (self.active,)))
+            page_index=self.index if full else 0
+            with (pdf.open(stream=self.raw,filetype='pdf') if full else scan_preview.sheet(self)) as d:
+                self.inline.setRows([])
+                args=list(self.args())
+                ink_styles=text_format.styles(self.box)
+                if self.inkPreview is not None:args[4],ink_styles=self.inkPreview
+                sz,n=edit(d,page_index,*args,report=self.report,styles=ink_styles,alignment=(None,'left','center','right')[self.alignment.currentIndex()],**self.editExtras())
+                p=d[page_index]
+                self.previewPic=pix(p,self.z*max(1,self.devicePixelRatioF()))
+                if not n and abs(self.active.angle)<1.8:
+                    frame=self.report.get('box',self.active.box)
+                    if self.report.get('preserved_members'):
+                        from dataclasses import replace
+                        b=replace(self.active,box=frame,text=self.box.toPlainText(),members=self.report['preserved_members'])
+                        rows=paper_text.positions(p,b,self.report.get('tail_rows'))
+                    else:
+                        rows=paper_text.preview_rows(p,frame,self.box.toPlainText(),self.report.get('rows'))
+                        if not rows and self.active.kind=='ocr' and self.report.get('rows')==1:
+                            row=paper_text.scan_row(p,self.active,self.box.toPlainText(),frame)
+                            if row:rows=[row]
+                    if rows:
+                        self.liveFrame=pdf.Rect(self.report.get("cell",self.active.cell or frame))
+                        if self.expandedScan():self.liveFrame|=self.active.box
+                        self.inline.setRows(rows)
+                        if self.inline.isVisible() and self.active.kind=='ocr':self.styleInline()
+                        else:self.placeOnSheet()
+                        self.growEditor()
+            if not self.inline.mapped() and self.inline.isVisible():
+                self.styleInline();self.growEditor()
             self.showSample(self.report.get('box'))
             note=self.report.get('repair') or self.report.get('reason','原框')
+            if self.report.get('reused') or self.report.get('synthesized'):
+                note=f"原字形 {self.report.get('reused',0)} 字 · 融合补字 {self.report.get('synthesized',0)} 字"
+            if self.report.get('shifted'):note+=f" · 已下移 {len(self.report['shifted'])} 段"
             show=f'{note}  ·  {sz:.1f} pt'
-            if self.active.kind=='text' and self.report.get('font'):show+='  ·  '+self.report['font']
+            if self.active.cell is not None and sz<self.fontSize.value()-.1 and self.active.kind!='ocr':
+                show=f'已缩至 {sz:.1f} pt · 点「排版方案」试借相邻行高'
+            if self.active.cell is not None:
+                if self.active.kind=='ocr':
+                    show=f'格内 {self.report.get("rows",1)} 行 · {sz:.1f} pt' + (' · 已缩小字号' if sz<self.fontSize.value()-.1 else '')
+                self.cellFit.setText('格内自动排版' if self.flow.currentIndex()==0 else self.flow.currentText())
+            if self.active.kind=='text' and self.active.cell is None and self.report.get('font'):show+='  ·  '+self.report['font']
             if n:show=f'增加 {n} 页续文  ·  {sz:.1f} pt'
+            if (any(self.scanMatch.tuning) and self.blurBtn.isEnabled() and
+                    not (self.report.get('reused') or self.report.get('synthesized'))):
+                show='未匹配到补字。应用后可重新选字微调。'
             self.info.setText(show if self.box.toPlainText().strip() else f'{note}  ·  清除选区文字')
             self.pic=self.base if self.compare else self.previewPic
             self.applyBtn.setEnabled(True)
         except Exception as e:
-            self.sample.hide();self.pic=self.base;self.previewPic=self.base;self.info.setText(str(e)[:95]);self.applyBtn.setEnabled(False)
+            self.scanDraft=None
+            self.layoutBlocked=True
+            if self.active.kind!='ocr' and not self.active.region_lines:
+                self.status.setText('空间不足时可点右侧「排版方案」，比较可行的排版方式。')
+            # A failed layout leaves the draft intact and the handles accessible.
+            if self.active.kind=='ocr' and self.active.cell is not None:
+                self.status.setText('请缩短内容或调小字号，扫描表格的边框保持不变。')
+            elif self.active.kind=='ocr' and self.active.cell is None:
+                self.status.setText('草稿仍可编辑。可改选「适应原框」或「自动续页」，不会覆盖下方原文。')
+            self.inline.setRows([])
+            if self.inline.isVisible():
+                self.styleInline()
+                if not self.inline.mapped():
+                    self.inline.setGeometry(qr(self.active.cell or self.active.box,self.z).toAlignedRect())
+                    self.inline.ensureCursorVisible()
+            self.sample.hide();self.pic=self.base;self.previewPic=self.base
+            self.info.setText(('草稿未应用 · ' if self.active.kind=='ocr' else '')+str(e)[:95])
+            self.applyBtn.setEnabled(False)
         self.paper.update()
     def showOriginal(self,show):
         if show:self.inline.hide()
@@ -1245,63 +2142,188 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         if not self.active:return
         self.closeFind()
         self._eraseMode=False;self.shimmerTimer.stop()
+        self.blurBtn.setChecked(False)
+        self.scanMatch=None
+        scan_preview.reset(self)
+        self.inline.setRows([]);self.originalRows=[];self.activeResource=None
+        self.editBackdrop=None;self.activeQtFont=None;self._boxResized=False;self._origBox=None
+        self.paper.boxDrag=None;self.paper.boxHover=None;self.paper.dragPic=None
         self.request+=1;self.patches={};self.report={};self.pending='';self.closeAfterJob=False
-        self.nextAction=None;self.inline.hide();self.timer.stop();self.active=None;self.side.hide();self.compare=False;self.pic=self.previewPic=self.base
+        self.nextAction=None;self.inline.hide();self.timer.stop();self.active=None
+        self.sideStack.setCurrentIndex(0)
+        self.compare=False;self.pic=self.previewPic=self.base
         self.controls();self.setMode(self.mode);self.paper.update();self.setFocus()
         if self.journal:self.journal.schedule()
+    def currentInk(self):
+        if not self.scanMatch or not self.scanMatch.selection:return None
+        return ink_session.recall(self.inkRecords,self.originalRows,self.scanMatch.selection)[1]
+    def retuning(self):
+        old=self.currentInk()
+        return (self.active.kind=='ocr' and self.scanMatch.selection
+                and self.scanMatch.tuning!=(old.settings if old else ink_session.ZERO)
+                and self.blurBtn.isEnabled() and self.active.text==self.box.toPlainText()
+                and self.bg.currentIndex()==0 and self.inkPreview is None
+                and text_format.styles(self.box)==self.initialStyles)
     def unchanged(self):
+        if self.retuning():return False
         if getattr(self,'_eraseMode',False):return False
         ocr_changed=(self.active.kind=='ocr' and self.active.cell is None and (abs(self.angleSpin.value()-getattr(self.active,'angle',0.))>=0.05 or self.blendCheck.isChecked()))
-        return (not ocr_changed and ((self.active.kind=='add' and not self.box.toPlainText().strip()) or (self.active.kind!='add' and self.box.toPlainText()==self.active.text and self.family.currentText()==self.active.family and abs(self.fontSize.value()-self.active.size)<.051 and self.color==self.active.color and self.bg.currentIndex()==0 and self.alignment.currentIndex()==0 and text_format.styles(self.box)==self.initialStyles)))
+        return (not ocr_changed and (not getattr(self,'_boxResized',False) or self.expandedScan()) and ((self.active.kind=='add' and not self.box.toPlainText().strip()) or (self.active.kind!='add' and self.box.toPlainText()==self.active.text and self.family.currentText()==self.active.family and abs(self.fontSize.value()-self.active.size)<.051 and self.color==self.active.color and self.bg.currentIndex()==0 and self.alignment.currentIndex()==0 and text_format.styles(self.box)==self.initialStyles)))
+    def switchOnError(self,err):
+        """Prompt user cleanly when switching away from an edit that cannot be applied."""
+        box=QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle('当前修改尚未保存')
+        box.setText(f'当前修改暂无法自动应用：\n{str(err)[:260]}\n\n你可以放弃当前修改并切换，或留在当前文本框继续修改。')
+        discard=box.addButton('放弃修改并切换',QMessageBox.DestructiveRole)
+        stay=box.addButton('继续编辑',QMessageBox.AcceptRole)
+        box.setDefaultButton(stay)
+        box.exec()
+        if box.clickedButton() is discard:
+            self.cancel()
+            return True
+        return False
     def apply(self,action='apply'):
         if not self.active:return False
         if self.unchanged():
             self.cancel();return True
         try:
             if not self.getPatch(action):return False
+            records=self.inkStates.get(id(self.raw),())
             with pdf.open(stream=self.raw,filetype='pdf') as d:
-                sz,n=edit(d,self.index,*self.args(),styles=text_format.styles(self.box),alignment=(None,'left','center','right')[self.alignment.currentIndex()],**self.editExtras())
-                if n and self.flow.currentText()=='智能排版':
-                    answer=QMessageBox.question(self,'文字超出可用空间',f'继续会在当前页后插入 {n} 页，原来的后续页面将顺延。是否继续？\n\n选择“否”可以回去精简文字或改用「适应原框」。',QMessageBox.Yes|QMessageBox.No,QMessageBox.No)
-                    if answer!=QMessageBox.Yes:return False
+                if self.retuning():
+                    old=self.currentInk()
+                    entry=ink_session.tune(d[self.index],self.scanMatch,self.originalRows,old,self.active)
+                    records=tuple(r for r in records if r is not old)+((entry,) if entry else ())
+                    n=0
+                else:
+                    self.scanMatch.captures=[]
+                    sz,n=edit(d,self.index,*self.args(),styles=text_format.styles(self.box),alignment=(None,'left','center','right')[self.alignment.currentIndex()],**self.editExtras())
+                    if self.inkRecords:
+                        changed_page=d[self.index]
+                        contents=set(changed_page.get_contents())
+                        invalid={id(r) for r in self.inkRecords if not r.valid(changed_page,contents)}
+                        records=tuple(r for r in records if id(r) not in invalid)
+                    records+=tuple(self.scanMatch.captures)
                 raw=d.tobytes()
-            self.cancel();self.commit(raw)
+            self.cancel();self.commit(raw,ink=records)
             msg='已应用修改，按 Ctrl + S 另存。' if not n else f'已插入 {n} 页续文，请检查下一页。'
             self.status.setText(msg);self.toastMsg('已应用修改' if not n else f'已插入 {n} 页续文')
             return True
-        except Exception as e:self.warn(e);return False
-    def commit(self,raw,destination=None):
+        except Exception as e:
+            if action=='switch':return self.switchOnError(e)
+            self.warn(e);return False
+    def commit(self,raw,destination=None,ink=None):
+        if ink is None:ink=() if raw is self.openedRaw else self.inkStates.get(id(self.raw),())
+        self.inkStates[id(raw)]=ink
         self.pageCache.clear()
         pos=self.scroll.verticalScrollBar().value()
         self.back.append((self.raw,self.index));self.forward.clear()
         while len(self.back)>1 and (len(self.back)>25 or sum(len(a[0]) for a in self.back)>350000000):self.back.pop(0)
+        live={id(a[0]) for a in self.back}|{id(raw)}
+        self.inkStates={k:v for k,v in self.inkStates.items() if k in live}
         self.reset(raw,self.index if destination is None else destination);self.scroll.verticalScrollBar().setValue(pos if destination is None else 0)
+    def restoreOriginal(self):
+        if self.busy or self.openedRaw is None:return
+        if self.pickingColor:self.stopColorPick()
+        self.gesture.abort()
+        draft=None
+        if self.active:
+            if not self.unchanged():
+                draft=(self.sourceBlock(),self.draftState(),self.mode)
+            self.cancel()
+        if self.raw is self.openedRaw and draft is None:return
+        with pdf.open(stream=self.openedRaw,filetype='pdf') as d:
+            self.commit(self.openedRaw,min(self.index,len(d)-1))
+        if draft:self.back[-1]=(*self.back[-1],draft)
+        self.toastMsg('已恢复到打开时的版本，Ctrl+Z 可撤销')
+    def draftState(self):
+        cur=self.selectionEditor().textCursor()
+        return (self.box.toPlainText(),text_format.styles(self.box),tuple(self.active.box),
+                self._boxResized,self.autoExpanded,self.family.currentText(),self.fontSize.value(),
+                self.color,self.flow.currentIndex(),self.alignment.currentIndex(),self.bg.currentIndex(),
+                self.angleSpin.value(),self.blendCheck.isChecked(),self.scanMatch.choice,self.scanMatch.tuning,self.scanMatch.selection,cur.anchor(),cur.position())
+    def captureDraft(self):
+        if not getattr(self,'draftReady',False) or not self.active or self.syncing or self.paper.boxDrag:return
+        if any(k.isSliderDown() for k in self.inkSliders):return
+        new=self.draftState()
+        if new[:-2]!=self.draftNow[:-2]:
+            if self.restoreRedo:
+                self.restoreRedo=False;self.forward.clear()
+            self.draftBack.append(self.draftNow)
+            del self.draftBack[:-100]
+            self.draftForward.clear()
+        self.draftNow=new
+    def restoreDraft(self,state):
+        from dataclasses import replace
+        self.draftReady=False;self.syncing=True;self.timer.stop()
+        text,styles,rect,resized,auto,family,pt,ink,flow,align,bg,angle,blend,choice,tuning,selection,anchor,pos=state
+        self.scanMatch.choice=choice
+        self.scanMatch.selection=selection
+        self.setInkTuning(tuning,refresh=False)
+        focus=self.selectionEditor()
+        try:
+            self.active.box=pdf.Rect(rect);self._boxResized=resized;self.autoExpanded=auto
+            self.inline.setRows([]);self.liveFrame=pdf.Rect(rect)
+            self.family.setCurrentText(family);self.fontSize.setValue(pt);self.setColor(ink)
+            self.flow.setCurrentIndex(flow);self.alignment.setCurrentIndex(align);self.bg.setCurrentIndex(bg)
+            self.angleSpin.setValue(angle);self.blendCheck.setChecked(blend)
+            for widget in (self.inline,self.box):
+                text_format.initialize(widget,replace(self.active,text=text,styles=styles))
+                cur=widget.textCursor();cur.setPosition(anchor);cur.setPosition(pos,QTextCursor.KeepAnchor)
+                widget.setTextCursor(cur)
+        finally:
+            self.syncing=False;self.draftReady=True
+        self.draftNow=state;self.lastSurface=focus
+        if focus is self.inline:focus.show()
+        focus.setFocus();self.queue();self.timer.stop();self.preview();self.updateFormatButtons()
     def undoEdit(self,d):
         if self.active:
-            for w in (self.inline,self.box):
-                if d<0 and w.document().isUndoAvailable():w.undo();return
-                if d>0 and w.document().isRedoAvailable():w.redo();return
-            if not self.unchanged():
-                if d<0:self.cancel()
+            self.captureDraft()
+            src,dst=(self.draftBack,self.draftForward) if d<0 else (self.draftForward,self.draftBack)
+            if src:
+                dst.append(self.draftNow)
+                self.restoreDraft(src.pop());return
+            if d>0 and self.restoreRedo and self.forward:
+                draft=(self.sourceBlock(),self.draftState(),self.mode)
+                self.cancel();self.history(1)
+                self.back[-1]=(*self.back[-1],draft)
                 return
+            if not self.unchanged() or not (self.back if d<0 else self.forward):return
             self.cancel()
         self.history(d)
     def history(self,d):
         source,target=(self.back,self.forward) if d<0 else (self.forward,self.back)
         if self.active or self.busy or not source:return
         self.pageCache.clear()
-        raw,i=source.pop();target.append((self.raw,i));self.reset(raw,i)
+        raw,i,*draft=source.pop()
+        target.append((self.raw,self.index))
+        self.reset(raw,i)
+        if draft:
+            block,state,mode=draft[0]
+            self.setMode(mode);self.begin(block)
+            self.draftBack.append(self.draftNow)
+            self.restoreDraft(state)
+            self.restoreRedo=True
         self.status.setText('已撤销一次修改。' if d<0 else '已重做一次修改。')
         self.toastMsg('已撤销' if d<0 else '已重做',1400)
     def saveAs(self):
         if self.busy or (self.active and not self.apply('save')):return
         directory=Path(sys.executable).resolve().parents[2] if getattr(sys,'frozen',False) and self.src.parent==ROOT else self.src.parent
-        path,_=QFileDialog.getSaveFileName(self,'另存 PDF 副本',str(directory/(self.src.stem+' - 已编辑.pdf')),'PDF 文件 (*.pdf)')
+        filters={'PNG 图片 (*.png)':'.png','JPEG 图片 (*.jpg *.jpeg)':'.jpg','WebP 图片 (*.webp)':'.webp','PDF 文件 (*.pdf)':'.pdf'}
+        default=self.src.stem+' - 已编辑'+('' if self.imageSize else '.pdf')
+        path,choice=QFileDialog.getSaveFileName(self,'另存图片副本' if self.imageSize else '另存 PDF 副本',
+            str(directory/default),';;'.join(filters) if self.imageSize else 'PDF 文件 (*.pdf)')
         if not path:return
-        if not path.lower().endswith('.pdf'):path+='.pdf'
+        ext=Path(path).suffix.lower()
+        if ext not in (('.png','.jpg','.jpeg','.webp','.pdf') if self.imageSize else ('.pdf',)):
+            path+=filters.get(choice,'.png') if self.imageSize else '.pdf'
+            if Path(path).exists() and QMessageBox.question(self,'替换副本？','该文件已存在，确认替换？',
+                    QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         try:
             self.status.setText('正在保存副本…')
-            export(self.raw,self.src,path)
+            if self.imageSize and not path.lower().endswith('.pdf'):export_image(self.raw,self.src,path)
+            else:export(self.raw,self.src,path)
             if self.journal:self.journal.clean()
             self.saved=self.raw;self.controls()
             name=Path(path).name[:42]
@@ -1309,11 +2331,19 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.toastMsg('已保存副本：'+name)
         except Exception as e:self.status.setText('保存失败，修改仍在窗口中。');self.warn(e)
 
+def installTranslations(app):
+    from PySide6.QtCore import QTranslator,QLibraryInfo
+    translator=QTranslator(app)
+    if translator.load('qtbase_zh_CN',QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+        app.installTranslator(translator)
+        app.uiTranslator=translator
+
 def run():
     import ctypes
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('Northcedar.PaperEdit')
     app=QApplication(sys.argv);app.setStyle('Fusion');app.styleHints().setColorScheme(Qt.ColorScheme.Light);app.setStyleSheet(STYLE)
     app.setApplicationName('纸上 PDF 编辑器')
+    installTranslations(app)
     win=Editor()
     screen=app.primaryScreen().availableGeometry()
     if screen.width()<1420 or screen.height()<950:win.showMaximized()
@@ -1326,6 +2356,7 @@ def run():
         win.draftLabel.setText('恢复副本不可用');win.draftLabel.setToolTip(str(e))
     win.start(sys.argv[1] if len(sys.argv)>1 else ROOT/'练习册.pdf')
     if not win.doc:win.start(ROOT/'练习册.pdf')
+    QTimer.singleShot(1200,prewarm_ocr)
     return app.exec()
 
 if __name__=='__main__':
