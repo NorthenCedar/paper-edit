@@ -6,12 +6,12 @@
 
 <p align="center">
   Windows 本地离线 PDF 编辑器，优先保留原版式，单击原文即可直接修改。<br/>
-  原位文字与段落编辑 · 复杂背景 / 手写体 / 倾斜字无痕替换 · 擦除与印章库 · 规则表格调整 · 零联网
+  图片直接改字与原尺寸另存 · 原位文字与段落编辑 · 复杂背景 / 手写体 / 倾斜字无痕替换 · 擦除与印章库 · 规则表格调整 · 零联网
 </p>
 
 <p align="center">
-  <a href="https://github.com/NorthenCedar/paper-edit/releases/latest/download/PaperEdit-v0.9.0-win64.zip">下载桌面版 (.zip)</a> ·
-  <a href="https://github.com/NorthenCedar/paper-edit/releases/tag/v0.9.0">发布页 (v0.9.0)</a> ·
+  <a href="https://github.com/NorthenCedar/paper-edit/releases/download/v0.9.20/PaperEdit-v0.9.20-win64.zip">下载桌面版 (.zip)</a> ·
+  <a href="https://github.com/NorthenCedar/paper-edit/releases/tag/v0.9.20">发布页 (v0.9.20)</a> ·
   <a href="使用说明.txt">使用说明</a>
 </p>
 
@@ -19,10 +19,10 @@
 
 ## 直接下载与使用（免安装）
 
-1. 在 [Releases](https://github.com/NorthenCedar/paper-edit/releases/tag/v0.9.0) 下载 **`PaperEdit-v0.9.0-win64.zip`**（已内置全部运行环境、RapidOCR 与本地修复模型 `lama_fp32.onnx`，**无需安装 Python，无需联网**）。
+1. 在 [Releases](https://github.com/NorthenCedar/paper-edit/releases/tag/v0.9.20) 下载 **`PaperEdit-v0.9.20-win64.zip`**（已内置全部运行环境、RapidOCR 与本地修复模型 `lama_fp32.onnx`，**无需安装 Python，无需联网**）。
 2. 解压到任意目录，**保持 `PaperEdit.exe` 与旁边的 `_internal` 文件夹在一起**。
 3. 双击 **`PaperEdit.exe`** 启动：默认载入两页练习册，可直接点击标题体验，也可把自己的 **PDF / JPG / PNG** 拖进窗口编辑（按住 `Shift` 拖入 PDF 可将其页面插入到当前页后）。
-4. 按 **`Ctrl+S`** 另存为副本，原件始终保留；随时按 **`F1`** 或点左下角 **「快捷键」** 查看完整快捷键速查。
+4. 按 **`Ctrl+S`** 另存为副本，原件始终保留。单张图片默认按原像素尺寸另存为 PNG，也可选择 JPG、WebP 或 PDF。随时按 **`F1`** 或点左下角 **「快捷键」** 查看完整快捷键速查。
 
 > 系统要求：Windows 10 / 11（64 位）。在开启系统透明效果的 Windows 11 上会自动启用无边框毛玻璃、圆角、原生最小化/还原/最大化动画与分屏贴靠。
 
@@ -112,7 +112,7 @@ python -m venv .venv
 ```
 
 由于体积超过 GitHub 单文件 100 MB 限制，仓库源码中不包含 `models/lama_fp32.onnx`（约 198 MB）：
-- 如需本地 AI 背景修复，可从上方 [Release 压缩包](https://github.com/NorthenCedar/paper-edit/releases/tag/v0.9.0) 中取出 `_internal/models/lama_fp32.onnx` 放到仓库的 `models/lama_fp32.onnx`；
+- 如需本地 AI 背景修复，可从上方 [Release 压缩包](https://github.com/NorthenCedar/paper-edit/releases/tag/v0.9.20) 中取出 `_internal/models/lama_fp32.onnx` 放到仓库的 `models/lama_fp32.onnx`；
 - 即使没有该模型，普通文字编辑、表格、页面管理及纯色/快速修补模式仍可正常使用。
 
 ```powershell
