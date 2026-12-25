@@ -1,7 +1,7 @@
 import sys,os,traceback
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
-VERSION='0.9.29'
+VERSION='0.9.30'
 os.chdir(ROOT)
 (ROOT/'tmp').mkdir(exist_ok=True)
 os.environ['TMP']=os.environ['TEMP']=str(ROOT/'tmp')
@@ -109,6 +109,11 @@ class GlyphTextEdit(QPlainTextEdit):
             cached=(pm,w_ratio,h_ratio,asc_ratio)
             self._glyphPixCache={key:cached}
         return cached
+    def keyPressEvent(self,e):
+        # Forward canvas/tool hotkeys to Editor instead of letting QListWidget swallow digits/Space as type-ahead search.
+        if e.key()==Qt.Key_Space or (e.modifiers()==Qt.NoModifier and Qt.Key_1<=e.key()<=Qt.Key_8) or e.matches(QKeySequence.Undo) or e.matches(QKeySequence.Redo) or e.key() in (Qt.Key_PageUp,Qt.Key_PageDown):
+            self.host.keyPressEvent(e);return
+        super().keyPressEvent(e)
     def paintEvent(self,e):
         super().paintEvent(e)
         if not faces.GLYPH_IMAGES:return
@@ -511,6 +516,11 @@ class PageList(QListWidget):
         super().mouseReleaseEvent(e)
         if origin and e.button()==Qt.LeftButton and 0<=dest<self.count() and dest!=origin[0] and self.indexAt(e.position().toPoint()).row()==dest:
             self.host.pageAction('move',origin[0],dest)
+    def keyPressEvent(self,e):
+        # Forward canvas/tool hotkeys to Editor instead of letting QListWidget swallow digits/Space as type-ahead search.
+        if e.key()==Qt.Key_Space or (e.modifiers()==Qt.NoModifier and Qt.Key_1<=e.key()<=Qt.Key_8) or e.matches(QKeySequence.Undo) or e.matches(QKeySequence.Redo) or e.key() in (Qt.Key_PageUp,Qt.Key_PageDown):
+            self.host.keyPressEvent(e);return
+        super().keyPressEvent(e)
     def paintEvent(self,e):
         super().paintEvent(e)
         if 0<=self.destination<self.count():
@@ -577,10 +587,13 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         rail.addWidget(self.pages,1)
         rule=QFrame();rule.setStyleSheet('background:rgba(255,255,255,35)');rule.setFixedHeight(1);rail.addWidget(rule)
         rail.addSpacing(6);self.state=label('就绪','state')
-        lamp=label('●');lamp.setStyleSheet('color:#79d37c;font-size:17px')
+        self.state.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
+        self.lamp=label('●');self.lamp.setStyleSheet('color:#79d37c;font-size:16px')
         self.shortcutBtn=decorate(btn(' 快捷键',self.help,'mode','查看全部快捷键与使用技巧  ·  F1 / Ctrl+/'),'help','#d6dfd6')
-        self.shortcutBtn.setStyleSheet('QPushButton#mode{padding:4px 8px;font-size:12px;color:#deebdf;border:1px solid rgba(255,255,255,32);border-radius:7px} QPushButton#mode:hover{background:rgba(236,244,236,36)}')
-        rail.addLayout(row(lamp,self.state,None,self.shortcutBtn))
+        self.shortcutBtn.setStyleSheet('QPushButton#mode{padding:4px 7px;font-size:12px;color:#deebdf;border:1px solid rgba(255,255,255,32);border-radius:7px} QPushButton#mode:hover{background:rgba(236,244,236,36)}')
+        status_row=row(self.lamp,self.state,self.shortcutBtn,space=6)
+        status_row.setStretch(1,1)
+        rail.addLayout(status_row)
         self.draftLabel=label('本地处理  ·  原件保留','subtitle');rail.addWidget(self.draftLabel)
         pane=QWidget();pane.setObjectName('pane');main.addWidget(pane,1)
         v=QVBoxLayout(pane);v.setSpacing(0);v.setContentsMargins(0,0,0,0)
@@ -658,9 +671,12 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.side=QFrame();self.side.setObjectName('side');self.side.setFixedWidth(288);body.addWidget(self.side)
         side_root=QVBoxLayout(self.side);side_root.setContentsMargins(0,0,0,0);side_root.setSpacing(0)
         self.sideStack=QStackedWidget();side_root.addWidget(self.sideStack)
-        # Page 0: Docked idle/context panel (never jumps layout when clicking in/out of text)
-        self.idlePanel=QWidget()
-        idle=QVBoxLayout(self.idlePanel);idle.setContentsMargins(18,18,18,18);idle.setSpacing(12)
+        # Page 0: Docked idle/context panel wrapped in a frameless scroll area so compact windows never clip text
+        self.idlePanel=QScrollArea();self.idlePanel.setWidgetResizable(True)
+        self.idlePanel.setFrameShape(QFrame.NoFrame)
+        self.idlePanel.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        idle_body=QWidget()
+        idle=QVBoxLayout(idle_body);idle.setContentsMargins(16,15,16,15);idle.setSpacing(10)
         self.idleTitle=label('改文字','title');idle.addWidget(self.idleTitle)
         self.idleDoc=label('','info');self.idleDoc.setWordWrap(True);idle.addWidget(self.idleDoc)
         self.idleGuide=label('','muted');self.idleGuide.setWordWrap(True);idle.addWidget(self.idleGuide)
@@ -675,24 +691,25 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.idleSave=decorate(btn(' 另存 PDF 副本',self.saveAs,'border','保存修改后的副本  ·  Ctrl+S'),'save')
         idle.addWidget(self.idleSave)
         idle.addStretch(1)
+        self.idlePanel.setWidget(idle_body)
         self.sideStack.addWidget(self.idlePanel)
         # Page 1: Active selection property inspector
         self.editPanel=QWidget()
-        s=QVBoxLayout(self.editPanel);s.setContentsMargins(18,18,18,18);s.setSpacing(11)
+        s=QVBoxLayout(self.editPanel);s.setContentsMargins(16,15,16,15);s.setSpacing(10)
         self.sideStack.addWidget(self.editPanel)
         from match_panel import MatchPanel
         self.matchPanel=MatchPanel(self)
         self.sideStack.addWidget(self.matchPanel)
         self.matchButton=btn('匹配',self.matchPanel.open,'border','字体匹配 · 对照原稿，为新增字选择字体')
         self.matchButton.setAccessibleName('字体匹配')
-        self.matchButton.setStyleSheet('font-size:13px;padding:4px 6px;color:#23753d')
+        self.matchButton.setStyleSheet('font-size:12px;padding:3px 6px;color:#23753d')
         self.matchButton.hide()
         libraryBtn=btn('字体库',self.fontLibrary,'border','导入并自动匹配本地字体')
-        libraryBtn.setStyleSheet('font-size:13px;padding:4px 6px')
+        libraryBtn.setStyleSheet('font-size:12px;padding:3px 6px')
         cancelBtn=btn('取消',self.cancel,tip='Esc')
-        cancelBtn.setStyleSheet('font-size:13px;padding:4px 6px')
-        self.kind=label('','title');self.kind.setStyleSheet('font-size:18px')
-        s.addLayout(row(self.kind,None,libraryBtn,self.matchButton,cancelBtn,space=4))
+        cancelBtn.setStyleSheet('font-size:12px;padding:3px 5px')
+        self.kind=label('','title');self.kind.setStyleSheet('font-size:17px')
+        s.addLayout(row(self.kind,None,libraryBtn,self.matchButton,cancelBtn,space=3))
         self.hint=label();self.hint.setTextFormat(Qt.PlainText);self.hint.setWordWrap(True);self.hint.setMaximumHeight(54);s.addWidget(self.hint)
         self.box=GlyphTextEdit();self.box.setPlaceholderText('这里和纸面同步，留空可删除原文');self.box.setMinimumHeight(65)
         self.syncing=False
@@ -1194,7 +1211,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         if not hasattr(self,'idleTitle'):return
         names=['改文字','改文字','框选改字','加文字','换图','改表格','移动对象','擦除区域']
         guides=[
-            '点文字编辑，从空白处拖框选多段。上方可切换自动分段与单行编辑。\n\n拖动文本框左右/下缘手柄可手动拉宽或拉高，避免输入时提前换行。\n\nShift+Enter 强制换行。误触图片识别时按 Esc 取消。',
+            '点文字直接编辑，从空白处拖框选多段；上方可切换自动分段与单行编辑。\n\n拖动虚线框上 8 个白色方块可调大小，拖左侧绿色手柄可微调位置。\n\nShift+Enter 强制换行；误触图片识别时按 Esc 取消。',
             '拖框选择多个段落，保留各段的位置和样式。按 1 恢复常规选字。',
             '在图片、扫描件、手写体或倾斜文字上按住左键拖出选区，本地 OCR 识别后即可替换。',
             '在纸面任意位置拖出一个文本框，直接输入新文字。',
@@ -1295,18 +1312,35 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         except Exception as e:self.warn(e)
     def turn(self,d):
         if not self.busy:self.navigate(min(len(self.doc)-1,max(0,self.index+d)))
+    def syncHistoryButtons(self):
+        if self.busy:
+            self.undo.setEnabled(False);self.redo.setEnabled(False);return
+        if self.active:
+            can_undo=bool(getattr(self,'draftBack',())) or not self.unchanged() or bool(self.back)
+            can_redo=bool(getattr(self,'draftForward',())) or (bool(getattr(self,'restoreRedo',False)) and bool(self.forward)) or (self.unchanged() and bool(self.forward))
+        else:
+            can_undo=bool(self.back);can_redo=bool(self.forward)
+        self.undo.setEnabled(can_undo);self.redo.setEnabled(can_redo)
     def controls(self):
         for w in [self.op,self.recentBtn,self.pages,self.pageNo,self.scan,self.findButton,self.pictureButton,self.manageButton,self.searchFrame,*self.modes]:w.setEnabled(not self.busy)
         self.syncPage()
         self.restoreBtn.setEnabled(not self.busy and self.openedRaw is not None and
                                    (self.raw is not self.openedRaw or bool(self.active)))
-        self.undo.setEnabled(not self.busy and (bool(self.back) or bool(self.active)))
-        self.redo.setEnabled(not self.busy and (bool(self.forward) or bool(self.active)))
+        self.syncHistoryButtons()
         self.save.setEnabled(not self.busy)
         self.autoBtn.setEnabled(not self.busy)
         self.updateTools()
         name=self.src.name+('  *' if self.raw is not self.saved else '')
-        self.state.setText('正在识别…' if self.busy else '编辑中' if self.active else '有未保存的修改' if self.raw is not self.saved else '就绪')
+        if self.busy:
+            st,tip,dot='识别中…','正在本地识别文字，按 Esc 取消','#7bc4fa'
+        elif self.active:
+            st,tip,dot='编辑中','当前正在编辑文字，Ctrl+Enter 应用，Esc 取消','#79d37c'
+        elif self.raw is not self.saved:
+            st,tip,dot='未保存','有未保存的修改，按 Ctrl+S 另存副本','#f5be4f'
+        else:
+            st,tip,dot='就绪','文档已就绪，原件始终保留','#79d37c'
+        self.state.setText(st);self.state.setToolTip(tip)
+        if hasattr(self,'lamp'):self.lamp.setStyleSheet(f'color:{dot};font-size:16px')
         self.title.setText(self.title.fontMetrics().elidedText(name,Qt.ElideMiddle,320))
         self.setWindowTitle(name+'    —    纸上 PDF 编辑器 '+VERSION)
     def redraw(self):
@@ -1936,6 +1970,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.draftReady=True
         self.draftBack=[];self.draftForward=[]
         self.draftNow=self.draftState()
+        self.syncHistoryButtons()
         QTimer.singleShot(0,self.reveal)
     def wheelEvent(self,e):
         if e.modifiers() & Qt.ControlModifier:
@@ -2362,6 +2397,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             del self.draftBack[:-100]
             self.draftForward.clear()
         self.draftNow=new
+        self.syncHistoryButtons()
     def restoreDraft(self,state):
         from dataclasses import replace
         self.draftReady=False;self.syncing=True;self.timer.stop()
@@ -2384,7 +2420,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.syncing=False;self.draftReady=True
         self.draftNow=state;self.lastSurface=focus
         if focus is self.inline:focus.show()
-        focus.setFocus();self.queue();self.timer.stop();self.preview();self.updateFormatButtons()
+        focus.setFocus();self.queue();self.timer.stop();self.preview();self.updateFormatButtons();self.syncHistoryButtons()
     def undoEdit(self,d):
         if self.active:
             self.captureDraft()

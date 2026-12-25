@@ -9,10 +9,10 @@ from PySide6.QtSvg import QSvgRenderer
 STYLE="""
 QWidget {color:#1a1a1a;font:14px 'Microsoft YaHei UI';selection-background-color:#266b3b;selection-color:white}
 QMainWindow, QWidget#mat, QWidget#pane, QScrollArea, QListWidget, QScrollArea > QWidget > QWidget{background:transparent;border:0}
-QFrame#header,QFrame#footer {background:rgba(250,250,247,48);border:none;border-bottom:1px solid rgba(80,85,72,34)}
-QFrame#footer {border:0;border-top:1px solid rgba(80,85,72,34)}
-QFrame#toolbar{background:rgba(250,250,247,64);border:none;border-bottom:1px solid rgba(80,85,72,34)}
-QFrame#side{background:rgba(250,250,247,170);border:0;border-left:1px solid #d8d5ce}
+QFrame#header,QFrame#footer {background:rgba(250,250,247,168);border:none;border-bottom:1px solid rgba(80,85,72,42)}
+QFrame#footer {border:0;border-top:1px solid rgba(80,85,72,42)}
+QFrame#toolbar{background:rgba(250,250,247,184);border:none;border-bottom:1px solid rgba(80,85,72,38)}
+QFrame#side{background:rgba(250,250,247,188);border:0;border-left:1px solid #d8d5ce}
 QDialog, QMessageBox, QInputDialog, QColorDialog {background-color:#f8f8f4;color:#19231c}
 QMessageBox QLabel, QInputDialog QLabel, QColorDialog QLabel {background:transparent;color:#19231c}
 QDialog QLineEdit, QDialog QTextEdit, QDialog QAbstractItemView {background:#fff;color:#19231c;border:1px solid #cdd6cc}
@@ -27,16 +27,16 @@ QMenu::item:disabled {color:#808880}
 QMenu::separator {height:1px;background:#d6ddd5;margin:4px 7px}
 QLabel{background:transparent}
 QLabel#title{font-weight:700;font-size:21px}
-QLabel#muted {color:#575952;font-size:13px}
-QLabel#message {font-size:13px;color:#275934}
+QLabel#muted {color:#464a42;font-size:13px}
+QLabel#message {font-size:13px;color:#1e5c32}
 QLabel#saveState{font-size:12px;color:#266b3b}
-QLabel#mono {font:13px Consolas;color:#575952}
-QLabel#info {color:#266b3b;background:#edf3ec;padding:8px;border-radius:6px;font-size:13px}
+QLabel#mono {font:13px Consolas;color:#464a42}
+QLabel#info {color:#1f5d32;background:#edf3ec;padding:8px;border-radius:6px;font-size:13px}
 QPushButton {background:transparent;border:1px solid transparent;border-radius:8px;padding:6px 10px;min-height:20px}
 QPushButton:hover{background:rgba(53,100,60,24)}
 QPushButton:focus{border-color:#558e5d}
 QPushButton:pressed,QPushButton:checked {background:#ddebde;color:#175a2d}
-QPushButton:disabled{color:#898c82}
+QPushButton:disabled{color:#7c8278}
 QPushButton#border{border:1px solid rgba(36,40,30,30);background:rgba(250,250,247,186)}
 QPushButton#border:hover {background:#fff;border-color:#9ebd9f}
 QPushButton#primary {background:#266b3b;color:white;font-weight:600;border:1px solid #246737;padding:7px 15px}
@@ -98,7 +98,7 @@ PATHS={
 }
 def icon(key,color='#30372e'):
     ico=QIcon()
-    for mode,col in [(QIcon.Normal,color),(QIcon.Active,color),(QIcon.Disabled,'#929a90')]:
+    for mode,col in [(QIcon.Normal,color),(QIcon.Active,color),(QIcon.Disabled,'#878f84')]:
         data=f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="{PATHS[key]}" fill="none" stroke="{col}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/></svg>'
         p=QPixmap(48,48);p.fill(Qt.transparent)
         a=QPainter(p);QSvgRenderer(data.encode()).render(a);a.end()
