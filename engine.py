@@ -6,6 +6,7 @@ import pymupdf as pdf
 from PIL import Image, ImageOps
 import numpy as np
 import faces,cells,rich
+import local_fonts
 
 pdf.TOOLS.set_small_glyph_heights(True)
 ALIAS='Ink'+uuid.uuid4().hex[:10]
@@ -13,6 +14,9 @@ def local_alias(page,suffix):
     # Reopening a subsetted export in this process can resolve an old Ink name
     # to a font without a Unicode cmap. Never send fresh text through that subset.
     names={a[4]:a[3] for a in page.get_fonts()}
+    if isinstance(suffix,int):
+        private=local_fonts.entries.get(list(FONTS)[suffix])
+        if private:suffix='L'+private.digest[:14]
     tag=ALIAS+str(suffix)
     while tag in names and '+' in names[tag]:
         tag+='F'
@@ -23,6 +27,7 @@ FONTS = {'微软雅黑':'msyh.ttc','微软雅黑 粗体':'msyhbd.ttc','宋体':'
          '楷体':'simkai.ttf','仿宋':'simfang.ttf','Arial':'arial.ttf','Arial Bold':'arialbd.ttf',
          'Times New Roman':'times.ttf','Calibri':'calibri.ttf'}
 def fontpath(name):
+    if name in local_fonts.entries:return str(local_fonts.entries[name].path)
     return str(Path(os.environ['WINDIR']) / 'Fonts' / FONTS[name])
 
 @functools.lru_cache(12)
@@ -35,6 +40,7 @@ for name,file in {
     '华文细黑':'STXIHEI.TTF','华文楷体':'STKAITI.TTF','华文行楷':'STXINGKA.TTF','方正舒体':'FZSTK.TTF',
     '华文仿宋':'STFANGSO.TTF','华文宋体':'STSONG.TTF','华文中宋':'STZHONGS.TTF','方正姚体':'FZYTK.TTF',
     '隶书':'SIMLI.TTF','幼圆':'SIMYOU.TTF',
+    '华文新魏':'STXINWEI.TTF','华文隶书':'STLITI.TTF','华文琥珀':'STHUPO.TTF','华文彩云':'STCAIYUN.TTF',
     'Times New Roman Bold':'timesbd.ttf','Times New Roman Italic':'timesi.ttf','Times New Roman Bold Italic':'timesbi.ttf',
     'Arial Italic':'ariali.ttf','Arial Bold Italic':'arialbi.ttf','Arial Narrow':'arialn.ttf',
     'Calibri Bold':'calibrib.ttf','Calibri Italic':'calibrii.ttf','Calibri Bold Italic':'calibriz.ttf',
@@ -54,6 +60,9 @@ ALIASES={'msyh':'微软雅黑','microsoftyahei':'微软雅黑','microsoftyaheiui
          'simli':'隶书','helvetica':'Arial','courier':'Courier New','times':'Times New Roman'}
 def guess_font(s):
     n=keyname(s['font'])
+    for name,item in tuple(local_fonts.entries.items()):
+        if any(n==keyname(alias) for alias in item.aliases) and local_fonts.supports(name,s['text']):
+            return name
     bold=rich.weight(s)
     italic=bool(s['flags']&2) or 'italic' in n or 'oblique' in n
     light='light' in n or '细体' in n
@@ -61,9 +70,9 @@ def guess_font(s):
     base=ALIASES.get(family) or next((name for name in FONTS if keyname(name)==family),None)
     if not base:
         base='宋体' if ('song' in n or 'sung' in n or '宋' in n) else '楷体' if 'kai' in n else '微软雅黑'
-    if base.isascii() and any('\u3400'<=c<='\u9fff' for c in s['text']):
+    if not local_fonts.is_cjk(base) and any('\u3400'<=c<='\u9fff' for c in s['text']):
         base='微软雅黑'
-    suffix=(' Bold' if bold else '')+(' Italic' if italic else '') if base.isascii() else ' 粗体' if bold else ' 细体' if light else ''
+    suffix=(' Bold' if bold else '')+(' Italic' if italic else '') if not local_fonts.is_cjk(base) else ' 粗体' if bold else ' 细体' if light else ''
     return next((v for v in (base+suffix,base+' Bold' if bold else base,base,'微软雅黑') if v in FONTS),'微软雅黑')
 
 def match_note(b):
@@ -79,7 +88,7 @@ def specimen_font(family):
 
 SCRIPT_FONTS={'华文行楷','方正舒体','Segoe Print','Segoe Script','Ink Free','Bradley Hand','Comic Sans MS'}
 
-def visual_match(image,text):
+def visual_match(image,text,include_local=True):
     """Compare normalized silhouettes of the same short string at a common scale."""
     import cv2
     from PIL import ImageDraw
@@ -111,6 +120,8 @@ def visual_match(image,text):
              ['微软雅黑','微软雅黑 粗体','宋体','楷体','黑体','仿宋','等线','华文楷体','华文行楷','方正舒体'])
     best=options[0];best_err=1e6
     if target is None:return best
+    if include_local:
+        options.extend(n for n in tuple(local_fonts.entries) if local_fonts.supports(n,text))
     for face in options:
         if face not in FONTS:continue
         f=specimen_font(face)
@@ -150,6 +161,7 @@ class Block:
     quad: tuple=()
     region_lines: tuple=()
     sections: tuple=()
+    scan_grid: tuple=()
 
 def native(page):
     from scan_match import layers,stamped
@@ -238,13 +250,29 @@ def bitmap(path,transparent=False):
         out.save(f,format='PNG')
         return f.getvalue(),out.width,out.height
 
+def _base_image_stream(page,name):
+    matrix=f'{page.rect.width:.9f} 0 0 {page.rect.height:.9f} 0 0'
+    return f'q\n{matrix} cm\n/{name} Do\nQ\n'.encode('ascii')
+
+
 def load(path):
     if Path(path).suffix.lower()!='.pdf':
         data,w,h=bitmap(path,transparent=True)
         d=pdf.open()
         k=842/max(w,h)
         p=d.new_page(width=w*k,height=h*k)
-        p.insert_image(p.rect,stream=data,keep_proportion=False)
+        ref=p.insert_image(p.rect,stream=data,keep_proportion=False)
+        # PyMuPDF rounds the placement scale in insert_image. A tiny overshoot
+        # can snap to a whole extra pixel on export, resampling the entire scan.
+        # This fresh page has just one image and no other drawing operations.
+        img=next(im for im in p.get_images() if im[0]==ref)
+        d.update_stream(p.get_contents()[0],_base_image_stream(p,img[7]))
+        if img[1]:
+            # The PDF soft mask already carries opacity. Retain straight RGB
+            # so partially transparent edges do not suffer two rounding passes.
+            with Image.open(io.BytesIO(data)) as original:
+                d.update_stream(ref,original.convert('RGB').tobytes())
+            d.xref_set_key(ref,'PaperEditStraightAlpha','true')
         d.xref_set_key(p.xref,'PaperEditImageSize',pdf.get_pdf_str(f'{w} {h}'))
     else:
         d=pdf.open(stream=Path(path).read_bytes(),filetype='pdf')
@@ -383,6 +411,27 @@ def _rec_best(ocr,crops,current_text,current_score,min_gain=0.04):
             best_t,best_s=txt,sc
     return best_t,best_s
 
+def _review_small(ocr,crop,text,score):
+    """Recheck an uncertain Chinese line at a second sampling scale."""
+    import cv2
+    from difflib import SequenceMatcher
+    h,w=crop.shape[:2]
+    if (not 6<=len(text)<=60 or not 22<=h<=112 or w>2400 or score>=.985
+            or any(not ('\u3400'<=c<='\u9fff' or c in '，。！？、：；（）《》') for c in text)):
+        return text,score
+    scale=max(.42,18/h)
+    small=cv2.resize(crop,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+    a,sa=_rec_best(ocr,[small],text,score,min_gain=.01)
+    b,sb=_rec_best(ocr,[crop],text,score,min_gain=.01)
+    if a==b and a!=text and min(sa,sb)>=.91:result,confidence=a,max(sa,sb)
+    elif sa>score+.06 and sa>.95:result,confidence=a,sa
+    else:return text,score
+    if (abs(len(text)-len(result))>1 or SequenceMatcher(None,text,result).ratio()<.76
+            or (text.endswith(('。','！','？')) and not result.endswith(text[-1]))):
+        return text,score
+    return result,confidence
+
+
 def stroke_bounds(image,a,b,c,d):
     # OCR can cut through a thin initial/final stroke or descender (g/y/p/q). Extend
     # connected strokes with a small margin and a hard cap on growth.
@@ -429,7 +478,16 @@ def _scan_ending(image,a,b,c,d,text):
         part=np.uint8(labels[y:y+t,x:x+w]==idx)
         _,_,inner,_=cv2.connectedComponentsWithStats(1-part,connectivity=4)
         if not any(i>0 and j>0 and i+u<w and j+v<t and count>=max(2,.055*w*t)
-                   for i,j,u,v,count in inner[1:]):continue
+                   for i,j,u,v,count in inner[1:]):
+            # JPEG fringes can almost fill the centre of a tiny hollow mark.
+            # Require a closed, central hole at both thresholds.
+            def hole(regions,fraction):
+                return any(i>0 and j>0 and i+u<w and j+v<t and count>=max(3,fraction*w*t)
+                           and .32*w<i+.5*u<.68*w and .32*t<j+.5*v<.68*t
+                           for i,j,u,v,count in regions[1:])
+            if not hole(inner,.028):continue
+            core=np.uint8(dist[y:y+t,x:x+w]>.38*peak)
+            if not hole(cv2.connectedComponentsWithStats(1-core,connectivity=4)[2],.06):continue
         if mask[:,x:x+w].sum()>area+1 or mask[:,x+w:x+w+max(2,round(.08*h))].any():continue
         earlier=np.where(mask[:,:x].any(axis=0))[0]
         if not len(earlier) or not 1<=x-earlier[-1]-1<=.32*h:continue
@@ -548,7 +606,7 @@ def _recognize_locked(image,z,x,y,limit,focused=False,cancelled=lambda:False):
             rect=pdf.Rect((a+x)/z,(b+y)/z,(c+x)/z,(d+y)/z)&limit
             if rect.is_empty: continue
             quad_pdf=tuple((float((px+x)/z),float((py+y)/z)) for px,py in quad_px)
-            face=visual_match(crop,txt)
+            face=visual_match(crop,txt,focused)
             w_pt,h_pt=rot_w/z,rot_h/z
             size=min(h_pt*.9,w_pt/max(.3,specimen_font(face).getlength(txt)/48))
             size,base,offset=faces.fit_scan(crop,txt,face,z,size)
@@ -562,11 +620,13 @@ def _recognize_locked(image,z,x,y,limit,focused=False,cancelled=lambda:False):
             crop=image[b:d,a:c]
             if float(score)<0.82 and min(crop.shape[:2])>=8:
                 txt,score=_rec_best(ocr,[enhance_contrast(crop)],txt,score,min_gain=0.04)
+            if focused and not cancelled():
+                txt,score=_review_small(ocr,crop,txt,float(score))
             mask,diff=ink_mask(crop)
             col=sample_ink_color(crop,mask,diff)
             rect=pdf.Rect((a+x)/z,(b+y)/z,(c+x)/z,(d+y)/z)&limit
             if rect.is_empty: continue
-            face=visual_match(crop,txt)
+            face=visual_match(crop,txt,focused)
             size=min(rect.height*.9,rect.width/max(.3,specimen_font(face).getlength(txt)/48))
             size,base,offset=faces.fit_scan(crop,txt,face,z,size)
             out.append(Block(rect,txt,round(max(4,size),1),face,int(col[0]*65536+col[1]*256+col[2]),'ocr',
@@ -679,9 +739,12 @@ def _rotated_quad_for_box(box,angle,quad=()):
         (cx-hw*ux+hh*vx,cy-hw*uy+hh*vy),
     )
 
-def edit(doc,index,block,text,family,size,color,flow='适应原框',background='快速修补',patch=None,report=None,styles=(),alignment=None,latin=None,angle=None,blend=False,custom_box=False,target_box=None,allow_continuation=True,scan_line=False,scan_match=None):
+def edit(doc,index,block,text,family,size,color,flow='适应原框',background='快速修补',patch=None,report=None,styles=(),alignment=None,latin=None,angle=None,blend=False,custom_box=False,target_box=None,allow_continuation=True,scan_line=False,scan_match=None,scan_layout=None):
     from dataclasses import replace as dc_replace
     import decorations
+    if scan_layout is not None:
+        scan_layout.write(doc[index],scan_match,report)
+        return size,0
     if flow=='借用行高':
         from space_options import borrow_row
         return borrow_row(doc,index,block,text,family,size,color,styles,alignment,report)
@@ -789,11 +852,12 @@ def edit(doc,index,block,text,family,size,color,flow='适应原框',background='
         extra=[]
         why='借用留白 · 原字号'
         if report is not None:report['preserved_members']=planned
-    elif flow=='智能排版' and (target_box is not None or outline or
+    elif flow=='智能排版' and (target_box is not None or outline or (origin.kind=='add' and '\n' in text) or
             (origin.kind=='text' and not origin.region_lines and not custom_box and
              (origin.members or urls or underline or (not allow_continuation and not alignment and
               ('\n' in text or len(text)>len(origin.text)))))):
         import flow_edit
+        if origin.kind=='add' and target_box is None:target_box=origin.box
         frame,rows,top,planned=flow_edit.layout(page,origin,text,faces.measure_face(font(family),resource),
                                                size,target_box,alignment,report)
         block=dc_replace(origin,box=frame)
@@ -990,6 +1054,21 @@ def image_size(page):
     return w,h
 
 
+def _alpha_base(page,w,h,images):
+    """Separate the untransformed imported background on the export copy only."""
+    doc=page.parent
+    streams=page.get_contents()
+    if not streams or page.rotation:return
+    for ref,mask,iw,ih,bits,space,_,name,*_ in images:
+        if not mask or (iw,ih,bits,space)!=(w,h,8,'DeviceRGB'):continue
+        if doc.xref_get_key(ref,'PaperEditStraightAlpha')!=('bool','true'):continue
+        if doc.xref_stream(streams[0])!=_base_image_stream(page,name):continue
+        base=Image.frombytes('RGB',(w,h),doc.xref_stream(ref))
+        base.putalpha(Image.frombytes('L',(w,h),doc.xref_stream(mask)))
+        doc.update_stream(streams[0],b'q Q')
+        return base
+
+
 def export_image(raw,src,dest):
     dest=Path(dest).resolve()
     if src and (Path(src).resolve()==dest or (dest.exists() and os.path.samefile(src,dest))):
@@ -1000,11 +1079,17 @@ def export_image(raw,src,dest):
         if len(doc)!=1 or not image_size(doc[0]):raise ValueError('请使用另存 PDF，保留文档的全部页面。')
         p=doc[0]
         w,h=image_size(p)
-        alpha=fmt!='JPEG' and any(i[1] for i in p.get_images())
+        images=p.get_images()
+        alpha=fmt!='JPEG' and any(i[1] for i in images)
+        base=_alpha_base(p,w,h,images) if alpha else None
         px=p.get_pixmap(matrix=pdf.Matrix(w/p.rect.width,h/p.rect.height),alpha=alpha)
         im=Image.frombytes('RGBa' if alpha else 'RGB',(px.width,px.height),px.samples)
-        if alpha:im=im.convert('RGBA')
         if im.size!=(w,h):im=im.crop((0,0,w,h))
+        if alpha:
+            im=im.convert('RGBA')
+            if base is not None:im=Image.alpha_composite(base,im)
+            # A transparent glyph overlay does not make opaque paper transparent.
+            if im.getchannel('A').getextrema()==(255,255):im=im.convert('RGB')
     fd,temp=tempfile.mkstemp(suffix=dest.suffix,dir=dest.parent)
     os.close(fd)
     try:
@@ -1016,6 +1101,37 @@ def export_image(raw,src,dest):
         Path(temp).unlink(missing_ok=True)
 
 
+def _canonical_text(doc,resources):
+    """Prefer standard Chinese code points in newly generated ToUnicode maps.
+
+    Source Han maps some compatibility characters and their common equivalents
+    to the same glyph. MuPDF emits the last code point, which breaks exact search.
+    """
+    import unicodedata
+    seen=set()
+    for page in doc:
+        for xref,_,_,_,tag,*_ in page.get_fonts():
+            if tag not in resources or xref in seen:continue
+            seen.add(xref)
+            kind,ref=doc.xref_get_key(xref,'ToUnicode')
+            if kind!='xref':continue
+            stream=int(ref.split()[0])
+            original=doc.xref_stream(stream)
+            if not original:continue
+            face=font(resources[tag])
+            def canonical(m):
+                cp=int(m[2],16)
+                alt={0xa0:' ',0x30fb:'·'}.get(cp)
+                if 0xf900<=cp<=0xfaff:alt=unicodedata.normalize('NFC',chr(cp))
+                if not alt or ord(alt)==cp or ord(alt)>65535:return m[0]
+                gid=face.has_glyph(ord(alt),fallback=0)
+                if not gid or gid!=face.has_glyph(cp,fallback=0):return m[0]
+                return m[1]+b'%04x>' % ord(alt)
+            # Only replace single mappings. Never change a range or content stream.
+            mapped=re.sub(rb'(?im)^(<[0-9a-f]{4}>[ \t]+<)(00a0|30fb|f[9a][0-9a-f]{2})>$',canonical,original)
+            if mapped!=original:doc.update_stream(stream,mapped)
+
+
 def export(raw,src,dest):
     dest=Path(dest).resolve()
     if src and (Path(src).resolve()==dest or (dest.exists() and os.path.samefile(src,dest))):
@@ -1024,7 +1140,13 @@ def export(raw,src,dest):
     os.close(fd)
     try:
         with pdf.open(stream=raw,filetype='pdf') as d:
-            d.subset_fonts()
+            # MuPDF's native subsetter fails on the large CID-keyed CFFs.
+            # Use its fontTools path only for documents using our bundled OTFs.
+            cff={ALIAS+'L'+f.digest[:14]:name for name,f in local_fonts.entries.items()
+                 if f.builtin and f.path.suffix=='.otf'}
+            use_tools=bool(cff) and any(f[4] in cff for page in d for f in page.get_fonts())
+            d.subset_fonts(fallback=use_tools)
+            if use_tools:_canonical_text(d,cff)
             d.save(temp,garbage=3,deflate=True)
         with pdf.open(temp) as check:
             check[0].get_pixmap(matrix=pdf.Matrix(.15,.15))

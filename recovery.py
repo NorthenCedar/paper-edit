@@ -35,6 +35,7 @@ def decode(data):
     data['members']=tuple((n,t,pdf.Rect(a)) for n,t,a in data['members'])
     data['styles']=tuple(tuple(r) for r in data['styles'])
     data['quad']=tuple(tuple(p) for p in data.get('quad',()))
+    data['scan_grid']=tuple(data.get('scan_grid',()))
     return Block(**data)
 
 class Journal:

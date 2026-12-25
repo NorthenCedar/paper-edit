@@ -324,6 +324,14 @@ class Frame:
     def nativeEvent(self,eventType,message):
         if sys.platform=='win32' and eventType==b'windows_generic_MSG':
             msg=wt.MSG.from_address(int(message))
+            if msg.message in (0x0100,0x0101) and msg.wParam==0xE7:  # VK_PACKET
+                # Windows has already translated these synthetic Unicode keys
+                # to WM_CHAR. Qt's key translation can reuse a previous packet
+                # when the low byte resembles a modifier (e.g. 我 = U+6211).
+                # Only consume the redundant down/up in our two edit surfaces.
+                focus=QApplication.focusWidget()
+                if focus is not None and focus in (getattr(self,'inline',None),getattr(self,'box',None)):
+                    return True,0
             if msg.message==0x0020: # WM_SETCURSOR safety net
                 ht=msg.lParam&0xFFFF
                 idc={10:32644,11:32644,12:32645,15:32645,13:32642,17:32642,14:32643,16:32643}.get(ht)

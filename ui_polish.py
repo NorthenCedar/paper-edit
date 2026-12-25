@@ -27,11 +27,20 @@ def ordered_fonts(fonts):
 
 def style_font_combo(combo, fonts, font_loader):
     """Render each entry in the font dropdown using its own typeface for instant visual matching."""
+    import local_fonts
     combo.clear()
     names = ordered_fonts(fonts)
     combo.addItems(names)
     for i, name in enumerate(names):
         try:
+            private=local_fonts.entries.get(name)
+            if private:
+                qf=QFont(private.family,11)
+                qf.setBold(private.bold)
+                qf.setItalic(private.italic)
+                combo.setItemData(i,qf,Qt.FontRole)
+                combo.setItemData(i,'本地字体库 · '+name,Qt.ToolTipRole)
+                continue
             real = font_loader(name).name
             base = real.removesuffix(' Regular').removesuffix(' Bold').removesuffix(' Italic').removesuffix(' Bold')
             qf = QFont(base)

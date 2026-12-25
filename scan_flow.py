@@ -70,7 +70,7 @@ def extend(page,row,new,kept,style,background,scan_match=None,report=None):
     size=row.size
     mapped=positions(page,row)[0]
     y=row.box.y0+row.baseline if row.baseline else mapped.bottom-.08*size
-    x=mapped.stops[-1][1]+(0 if row.source.startswith('PaperScan:') else size*.045)
+    x=mapped.stops[-1][1]+(0 if row.scan_grid or row.source.startswith('PaperScan:') else size*.045)
     metric=font(row.family)
     suffix=new[len(kept):]
     parts=plan(page,row,suffix,x,y,metric,size)

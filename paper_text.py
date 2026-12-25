@@ -12,6 +12,21 @@ class Row:
     bottom:float
     stops:list
 
+def trailing_line(h):
+    """A newline has a cursor position before there is ink to measure."""
+    rows=h.inline.rows
+    text=h.box.toPlainText()
+    if not rows or not text.endswith('\n') or h.active.cell is not None:return False
+    end=qtpos(text,len(text))
+    last=rows[-1]
+    if last.stops[-1][0]!=end-1:return False
+    step=h.active.leading*h.fontSize.value()
+    bottom=last.bottom+step
+    if bottom>h.page.rect.y1:return False
+    h.liveFrame.y1=max(h.liveFrame.y1,bottom+.5)
+    h.inline.setRows(rows+[Row(last.top+step,bottom,[(end,rows[0].stops[0][1])])])
+    return True
+
 def scan_row(page,b,text,rect,start=0):
     """Measure visible ink, excluding blank padding in a dragged rectangle."""
     from engine import render,ink_mask
@@ -36,6 +51,11 @@ def scan_row(page,b,text,rect,start=0):
     left,right=np.percentile(xs,[.2,99.8]);right+=1
     top,bottom=np.percentile(ys,[.25,99.75]);bottom+=1
     if right<=left+2:return None
+    if b.scan_grid and b.text==text and not b.source.startswith('PaperScan:'):
+        origin,pitch=b.scan_grid
+        # The last punctuation cell can extend beyond the OCR ink rectangle.
+        stops=[(start+i,origin+i*pitch) for i in range(len(text)+1)]
+        return Row(max(rect.y0,(y+top-1)/z),min(rect.y1,(y+bottom+1)/z),stops)
     seg=glyph_cutout.segment_glyphs(arr,text) if len(text)<=80 else None
     indices=[i for i,c in enumerate(text) if not c.isspace()]
     if seg and len(seg[0])==len(indices):
@@ -51,6 +71,20 @@ def scan_row(page,b,text,rect,start=0):
             return _ink_row(text,start,[edges[i] for i in range(len(text)+1)],top,bottom,x,y,z,rect)
     widths=[max(.01,font(b.family).text_length(c,fontsize=1)) for c in text]
     edges=[left]+list(left+np.cumsum(widths)*(right-left)/sum(widths))
+    # Long or touching rows may not segment into individual glyphs. The
+    # rightmost ink of a CJK stop is well short of its full advance. Locate
+    # its own gap before estimating the other stops, or we'd cut into a Hanzi.
+    if len(text)>1 and text[-1] in '。，、！？：；' and not text[-2].isspace():
+        em=b.size*z
+        active=(mask>0).sum(axis=0)>=max(1,.035*em)
+        spans=np.flatnonzero(np.diff(np.r_[0,active,0])).reshape(-1,2)
+        if len(spans)>=2:
+            prev=spans[-2,1]
+            a,end=spans[-1]
+            if (.04*em<=end-a<=.6*em and 1<=a-prev<.75*em
+                    and end>mask.shape[1]-1.5*em and prev>left):
+                cut=(prev+a)/2
+                edges=[left]+list(left+np.cumsum(widths[:-1])*(cut-left)/sum(widths[:-1]))+[end]
     return _ink_row(text,start,edges,top,bottom,x,y,z,rect)
 
 
@@ -86,7 +120,10 @@ def positions(page,b,tails=None):
             continue
         source=b.region_lines[idx] if idx<len(b.region_lines) else b
         if b.kind=='ocr':
-            row=scan_row(page,source,t,r,qtpos(b.text,start))
+            # A single dragged frame can be wider than the detected line.
+            # Measure exactly the same pixels as the subsequent fixed-line edit.
+            ink_rect=source.box if source.text==t and not b.members else r
+            row=scan_row(page,source,t,ink_rect,qtpos(b.text,start))
             if row:
                 rows.append(row)
                 continue
@@ -201,6 +238,7 @@ class PaperInput:
     def cursorRect(self,*args):
         if not self.mapped():return super().cursorRect(*args)
         n=(args[0] if args else self.textCursor()).position()
+        if n in self.softBreaks():n+=1
         row=min(reversed(self.rows),key=lambda a:max(a.stops[0][0]-n,n-a.stops[-1][0],0))
         x=min(row.stops,key=lambda p:abs(p[0]-n))[1]
         l,t=self.local(x,row.top);_,b=self.local(x,row.bottom)
@@ -239,8 +277,21 @@ class PaperInput:
     def mouseReleaseEvent(self,e):
         if not self.dragging:return super().mouseReleaseEvent(e)
         self.mouseMoveEvent(e);self.dragging=False
+    def softBreaks(self):
+        layout=getattr(self.parentWidget().host,'scanLayout',None)
+        return layout.soft if layout and self.mapped() else ()
     def keyPressEvent(self,e):
         key=e.key()
+        soft=self.softBreaks()
+        if soft and key in (Qt.Key_Backspace,Qt.Key_Delete) and not e.modifiers():
+            cur=self.textCursor()
+            n=cur.position()
+            if not cur.hasSelection() and (n-1 if key==Qt.Key_Backspace else n) in soft:
+                # A former scan line break now has zero width. Delete the
+                # adjacent visible character with it in one undoable edit.
+                op=QTextCursor.Left if key==Qt.Key_Backspace else QTextCursor.Right
+                cur.movePosition(op,QTextCursor.KeepAnchor,2)
+                cur.removeSelectedText();self.setTextCursor(cur);e.accept();return
         if (self.mapped() and key in (Qt.Key_Left,Qt.Key_Right) and
                 not e.modifiers()&(Qt.AltModifier|Qt.MetaModifier)):
             cur=self.textCursor()
@@ -253,6 +304,9 @@ class PaperInput:
                 if e.modifiers()&Qt.ControlModifier:
                     op=QTextCursor.WordLeft if left else QTextCursor.WordRight
                 cur.movePosition(op,QTextCursor.KeepAnchor if shift else QTextCursor.MoveAnchor)
+                if cur.position() in soft:
+                    cur.movePosition(QTextCursor.Left if left else QTextCursor.Right,
+                                     QTextCursor.KeepAnchor if shift else QTextCursor.MoveAnchor)
             self.setTextCursor(cur);self.refreshCaret();e.accept();return
         if self.mapped() and key in (Qt.Key_Up,Qt.Key_Down,Qt.Key_Home,Qt.Key_End) and not e.modifiers()&Qt.ControlModifier:
             cur=self.textCursor();n=cur.position()

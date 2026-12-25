@@ -141,6 +141,57 @@ def _parse_differences_encoding(doc, font_xref):
     return ('diff', char_to_code) if char_to_code else (None, None)
 
 
+class _DocumentCodes(dict):
+    """Defer cross-page work until a glyph is actually missing on this page."""
+    def __init__(self,chars,doc,ref,name,mode,aux):
+        super().__init__(chars)
+        self.lookup=(doc,ref,name,mode,aux)
+
+    def __contains__(self,ch):
+        if super().__contains__(ch):return True
+        if self.lookup and ch and ch.isprintable() and not ch.isspace():
+            doc,ref,name,mode,aux=self.lookup
+            self.lookup=None
+            if not doc.is_closed:
+                for uni,(gid,width) in _shared_glyphs(doc,ref,name).items():
+                    cid=gid if mode=='identity' else aux.get(gid)
+                    if cid is not None and 0<cid<=65535:
+                        self.setdefault(chr(uni),(f'{cid:04x}',width))
+        return super().__contains__(ch)
+
+    def __missing__(self,ch):
+        if ch in self:return self[ch]
+        raise KeyError(ch)
+
+    def get(self,ch,default=None):
+        return self[ch] if ch in self else default
+
+
+def _shared_glyphs(doc,ref,name):
+    """Index visible glyphs once per shared font object, never by family alone."""
+    cache=doc.__dict__.setdefault('_paper_glyphs',{})
+    if ref in cache:return cache[ref]
+    found={};ambiguous=set()
+    for number in range(len(doc)):
+        try:
+            entries=doc.get_page_fonts(number,full=True)
+            if not any(f[0]==ref and not f[6] for f in entries):continue
+            if any(f[0]!=ref and norm(f[3])==name for f in entries):continue
+            for span in doc[number].get_texttrace():
+                sz=span.get('size',0.)
+                if (norm(span['font'])!=name or span['type']!=0 or span['dir'][0]<.999
+                        or sz<=0 or span.get('opacity',1)<.9):continue
+                for uni,gid,_,box in span['chars']:
+                    if not 32<=uni<=0x10ffff or uni==0xfffd or not 0<gid<=65535:continue
+                    if uni in found and found[uni][0]!=gid:ambiguous.add(uni)
+                    width=(box[2]-box[0])/sz
+                    if 0<width<4:found.setdefault(uni,(gid,width))
+        except (ValueError,RuntimeError,KeyError):continue
+    for u in ambiguous:found.pop(u,None)
+    cache[ref]=found
+    return found
+
+
 def original_codes(page, block):
     entry = _find_font_entry(page, block)
     if not entry:
@@ -221,6 +272,16 @@ def original_codes(page, block):
                     chars[ch] = (code, max(0.0, (box[2] - box[0]) / sz))
                 continue
             chars[ch] = (code, max(0.0, (box[2] - box[0]) / sz))
+    if mode in ('identity','map'):
+        # One-page preview copies can renumber xrefs. Resolve the original
+        # resource via the unchanged page alias before looking up other pages.
+        source=getattr(doc,'_paper_origin',None)
+        parent,original=doc,ref
+        if source:
+            parent,refs=source
+            original=refs.get((alias,base))
+        if chars and original and len(parent)>1:
+            chars=_DocumentCodes(chars,parent,original,name,mode,aux)
     if chr(160) in chars:chars.setdefault(chr(32),chars[chr(160)])
     return FontResource(alias, chars, ref) if chars else None
 

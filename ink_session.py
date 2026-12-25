@@ -1,6 +1,7 @@
 """In-memory scan adjustment recipes. Never serialize source crops into a PDF."""
 from dataclasses import dataclass,replace
 from hashlib import blake2s
+import re
 import pymupdf as pdf
 
 ZERO=(0,0,0)
@@ -94,7 +95,8 @@ class Generated:
         rect=pdf.Rect(self.left,self.center-height/2,self.right,self.center+height/2)
         if self.bound:rect &= self.bound
         if not page.rect.contains(rect) or rect.is_empty:raise ValueError('字面超出页面，请减小大小。')
-        page.insert_image(rect,stream=png,keep_proportion=False)
+        rect=source.placed(self.line,rect)
+        place_image(page,rect,png)
         updated=page.get_contents()
         stream=updated.pop()
         updated.insert(pos,stream)
@@ -102,11 +104,33 @@ class Generated:
         return record(page,old.positions,settings,[stream],self)
 
 
-def insert(page,box,png,source,row,text,size):
+def place_image(page,box,png):
+    """Keep the exact dimensions of a new image, including at export zoom.
+
+    Rounding a scale in insert_image can add an entire pixel to an aligned
+    rectangle. Only rewrite our own newly generated, single-image stream.
+    """
     page.insert_image(box,stream=png,keep_proportion=False)
+    if page.rotation:return
+    doc=page.parent
+    ref=page.get_contents()[-1]
+    stream=doc.xref_stream(ref)
+    match=re.fullmatch(rb'\s*q\s+[-.0-9\s]+cm\s+(/\S+)\s+Do\s+Q\s*',stream)
+    if not match:return
+    # Bias the edges very slightly inward. PDF coordinates are float32,
+    # and an edge just below integer 505 would otherwise floor to 504.
+    pad=min(.001,box.width/1000,box.height/1000)
+    rect=(box+(pad,pad,-pad,-pad))*~page.transformation_matrix
+    matrix=f'{rect.width:.9f} 0 0 {rect.height:.9f} {rect.x0:.9f} {rect.y0:.9f}'
+    doc.update_stream(ref,b'q\n'+matrix.encode('ascii')+b' cm\n'+match[1]+b' Do\nQ\n')
+
+
+def insert(page,box,png,source,row,text,size):
+    place_image(page,box,png)
     if source.captures is None:return
     from copy import copy
     model=copy(source)
+    model.borrowed={k:v for k,v in source.borrowed.items() if k[1] in text}
     model.captures=None;model._source=None;model.selection=None;model.records=()
     center=(box.y0+box.y1)/2
     recipe=Generated(model,row,text,size,center,box.x0,box.x1,row.cell)

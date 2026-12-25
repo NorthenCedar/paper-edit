@@ -1,0 +1,66 @@
+[
+  {
+    "name": "思源黑体",
+    "file": "SourceHanSansSC-Regular.otf",
+    "version": "Version 2.005;addfeatures 5.0.0b21",
+    "sha256": "f1d8611151880c6c336aabeac4640ef434fa13cbfbf1ffe82d0a71b2a5637256",
+    "license": "SourceHanSansCN-OFL.txt",
+    "source": "https://github.com/adobe-fonts/source-han-sans/blob/release/OTF/SimplifiedChinese/SourceHanSansSC-Regular.otf"
+  },
+  {
+    "name": "思源黑体 粗体",
+    "file": "SourceHanSansSC-Bold.otf",
+    "version": "Version 2.005;addfeatures 5.0.0b21",
+    "sha256": "df2b90f5bcc6d01dfc964cec5f6d535d6b6aebd26ed7fd79a9c1b3f2112fcb6b",
+    "license": "SourceHanSansCN-OFL.txt",
+    "source": "https://github.com/adobe-fonts/source-han-sans/blob/release/OTF/SimplifiedChinese/SourceHanSansSC-Bold.otf"
+  },
+  {
+    "name": "思源宋体",
+    "file": "SourceHanSerifSC-Regular.otf",
+    "version": "Version 2.003;hotconv 1.1.1;makeotfexe 2.6.0",
+    "sha256": "78aa7a328fd974df2d688c8a9fd74a33d8334dfa84ab24d9d11efb2ffc464117",
+    "license": "SourceHanSerifCN-OFL.txt",
+    "source": "https://github.com/adobe-fonts/source-han-serif/blob/release/OTF/SimplifiedChinese/SourceHanSerifSC-Regular.otf"
+  },
+  {
+    "name": "思源宋体 粗体",
+    "file": "SourceHanSerifSC-Bold.otf",
+    "version": "Version 2.003;hotconv 1.1.1;makeotfexe 2.6.0",
+    "sha256": "706b8c0de2deff6cbc0c87e2cdedfd33a78b7ffd76cebb4549012f197ba611fe",
+    "license": "SourceHanSerifCN-OFL.txt",
+    "source": "https://github.com/adobe-fonts/source-han-serif/blob/release/OTF/SimplifiedChinese/SourceHanSerifSC-Bold.otf"
+  },
+  {
+    "name": "霞鹜文楷",
+    "file": "LXGWWenKai-Regular.ttf",
+    "version": "Version 1.530; October 18, 2026",
+    "sha256": "2d73eea94ad808999d90c0000c239a84a33b09d4bc6ab6c5b8bbf1eda8a7fc8b",
+    "license": "LXGWWenKai-OFL.txt",
+    "source": "https://github.com/lxgw/LxgwWenKai/blob/main/fonts/TTF/LXGWWenKai-Regular.ttf"
+  },
+  {
+    "name": "站酷快乐体",
+    "file": "ZCOOLKuaiLe-Regular.ttf",
+    "version": "Version 2.001",
+    "sha256": "812a6fc1fe54b6d73a419245c32dfeba8aa33104d5be90d1cf6af082007cb71d",
+    "license": "ZCOOLKuaiLe-OFL.txt",
+    "source": "https://github.com/google/fonts/blob/main/ofl/zcoolkuaile/ZCOOLKuaiLe-Regular.ttf"
+  },
+  {
+    "name": "站酷小薇体",
+    "file": "ZCOOLXiaoWei-Regular.ttf",
+    "version": "Version 1.000",
+    "sha256": "a42b620140f493db42f741351dfbf343c0936d58588ee8004b8b2a218d997ff1",
+    "license": "ZCOOLXiaoWei-OFL.txt",
+    "source": "https://github.com/google/fonts/blob/main/ofl/zcoolxiaowei/ZCOOLXiaoWei-Regular.ttf"
+  },
+  {
+    "name": "马善政毛笔楷书",
+    "file": "MaShanZheng-Regular.ttf",
+    "version": "Version 2.003",
+    "sha256": "6d2546bb189c732a8ca29af9e22457b152387d158aa459e4ac2ce1e51788b7fb",
+    "license": "MaShanZheng-OFL.txt",
+    "source": "https://github.com/google/fonts/blob/main/ofl/mashanzheng/MaShanZheng-Regular.ttf"
+  }
+]

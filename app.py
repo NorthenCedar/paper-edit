@@ -1,6 +1,7 @@
 import sys,os,traceback
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
+VERSION='0.9.29'
 os.chdir(ROOT)
 (ROOT/'tmp').mkdir(exist_ok=True)
 os.environ['TMP']=os.environ['TEMP']=str(ROOT/'tmp')
@@ -8,9 +9,9 @@ from PySide6.QtWidgets import *
 from PySide6.QtCore import Qt,QRectF,QPointF,QSize,QThread,Signal,QTimer
 from PySide6.QtGui import *
 from engine import *
-import restore,ink_session
+import restore,ink_session,glyph_finder,local_fonts
 import paragraphs as reading
-import paper_text,region_edit,scan_preview,scan_match
+import paper_text,region_edit,scan_preview,scan_match,scan_paragraph
 import grid_edit,gestures,text_format,document_ui,recovery,stamps,ui_polish
 
 from desk import STYLE,Frame,Drag,Light,decorate
@@ -37,6 +38,20 @@ def combo(options):
 
 def qr(r,z):
     return QRectF(r.x0*z,r.y0*z,r.width*z,r.height*z)
+
+def copy_name(src,directory,image):
+    """Suggest a free name without appending another '已编辑' on each reopen."""
+    import re
+    stem=src.stem
+    index=1
+    while m:=re.fullmatch(r'(.+) - 已编辑(?: \((\d{1,6})\))?',stem):
+        index=max(index+1,int(m.group(2) or '1')+1)
+        stem=m.group(1)
+    ext='.png' if image else '.pdf'
+    while True:
+        title=stem+' - 已编辑'+(f' ({index})' if index>1 else '')
+        if not (directory/(title+ext)).exists():return title+('' if image else ext)
+        index+=1
 
 def pix(page,z):
     z=min(z,math.sqrt(12000000/max(1,page.rect.get_area())),10000/max(1,page.rect.width,page.rect.height))
@@ -506,6 +521,8 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
     visualReader=Reader
     def __init__(self):
         super().__init__()
+        self.glyphFinder=glyph_finder.Finder(self)
+        local_fonts.load(self.dataDir())
         self.resize(1370,900);self.setMinimumSize(970,665);self.setWindowIcon(QIcon(brand()))
         self.setAcceptDrops(True);self.mode=0;self.z=1.25;self.active=None;self.ocr=[];self.busy=False
         self.gesture=gestures.Gestures(self);self.scanGroups=[];self.autoParagraph=True;self.cellRects=None;self.nextAction=None;self.job=None;self.request=0;self.patches={};self.pending='';self.report={}
@@ -530,7 +547,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.lights=[]
         for col,title,fn in [('#ff5f57','关闭',self.close),('#febc2e','最小化',self.showMinimized),('#28c840','最大化 / 还原',self.maximize)]:
             lamp=Light(col,title,fn);lights.addWidget(lamp);self.lights.append(lamp)
-        lights.addStretch();lights.addWidget(label('v0.9.20','tag'));lights.addSpacing(4)
+        lights.addStretch();lights.addWidget(label('v'+VERSION,'tag'));lights.addSpacing(4)
         rail.addWidget(controls)
         identity=Drag();ids=row(space=11);ids.setContentsMargins(4,8,0,12);identity.setLayout(ids)
         emblem=QLabel();emblem.setFixedSize(38,38)
@@ -652,6 +669,8 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.openImageBtn=decorate(btn(' 打开图片改字',lambda:self.finishThen(lambda:self.choose(True)),'border','打开照片或截图，识别并修改文字'),'folder')
         idle.addWidget(self.openImageBtn)
         idle.addWidget(decorate(btn(' 识别本页图中文字',self.scanHere,'border','本地 OCR 识别当前页的图片与扫描件'),'ocr'))
+        self.libraryBtn=decorate(btn(' 本地字体库',self.fontLibrary,'border','导入字体，仅在纸上使用'),'text')
+        idle.addWidget(self.libraryBtn)
         idle.addWidget(decorate(btn(' 快捷键与使用技巧',self.help,'border','查看全部快捷键  ·  F1 / Ctrl+/'),'help'))
         self.idleSave=decorate(btn(' 另存 PDF 副本',self.saveAs,'border','保存修改后的副本  ·  Ctrl+S'),'save')
         idle.addWidget(self.idleSave)
@@ -664,10 +683,16 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         from match_panel import MatchPanel
         self.matchPanel=MatchPanel(self)
         self.sideStack.addWidget(self.matchPanel)
-        self.matchButton=btn('字体匹配',self.matchPanel.open,'border','对照原稿，为新增字选择字体')
+        self.matchButton=btn('匹配',self.matchPanel.open,'border','字体匹配 · 对照原稿，为新增字选择字体')
+        self.matchButton.setAccessibleName('字体匹配')
         self.matchButton.setStyleSheet('font-size:13px;padding:4px 6px;color:#23753d')
         self.matchButton.hide()
-        self.kind=label('','title');s.addLayout(row(self.kind,None,self.matchButton,btn('取消',self.cancel,tip='Esc')))
+        libraryBtn=btn('字体库',self.fontLibrary,'border','导入并自动匹配本地字体')
+        libraryBtn.setStyleSheet('font-size:13px;padding:4px 6px')
+        cancelBtn=btn('取消',self.cancel,tip='Esc')
+        cancelBtn.setStyleSheet('font-size:13px;padding:4px 6px')
+        self.kind=label('','title');self.kind.setStyleSheet('font-size:18px')
+        s.addLayout(row(self.kind,None,libraryBtn,self.matchButton,cancelBtn,space=4))
         self.hint=label();self.hint.setTextFormat(Qt.PlainText);self.hint.setWordWrap(True);self.hint.setMaximumHeight(54);s.addWidget(self.hint)
         self.box=GlyphTextEdit();self.box.setPlaceholderText('这里和纸面同步，留空可删除原文');self.box.setMinimumHeight(65)
         self.syncing=False
@@ -788,6 +813,61 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.setMode(0)
     def dataDir(self):
         return Path(sys.executable).resolve().parents[2] if getattr(sys,'frozen',False) else ROOT
+    def fontLibrary(self,paths=()):
+        if self.busy or self.job or self.visualJob:
+            self.toastMsg('请等当前识别或修复完成后再导入字体。')
+            return
+        from font_dialog import FontDialog
+        dialog=FontDialog(self)
+        if paths:dialog.add(paths)
+        dialog.exec()
+        dialog.deleteLater()
+        if self.active:self.selectionEditor().setFocus()
+    def importFonts(self,paths):
+        result=local_fonts.import_files(paths)
+        if result[0]:self.fontsChanged()
+        return result
+    def fontsChanged(self):
+        current=self.family.currentText()
+        with QSignalBlocker(self.family):
+            ui_polish.style_font_combo(self.family,FONTS,font)
+            if current in FONTS:self.family.setCurrentText(current)
+        if not self.doc:return
+        b=self.active
+        if not b:
+            if self.lines:
+                pos=self.scroll.verticalScrollBar().value()
+                self.go(self.index)
+                self.scroll.verticalScrollBar().setValue(pos)
+            self.visualCache.clear()
+            return
+        # A manual selection or tuning stays locked. Refit unmodified controls
+        # against the original pixels without replacing either text document.
+        if (b.kind!='ocr' or b.cell is not None or current!=b.family or self._boxResized
+                or abs(b.size-self.fontSize.value())>.051 or self.scanMatch.choice
+                or any(self.scanMatch.tuning) or self.currentInk()):return
+        model=scan_match.Collection()
+        model.records=self.inkRecords
+        matched=model.fit(self.page,b)
+        if not model.primary:return
+        self.glyphFinder.stop()
+        scan_preview.reset(self)
+        self.active=matched
+        self.scanMatch=model
+        self.originalRows=paper_text.positions(self.page,matched)
+        with QSignalBlocker(self.family),QSignalBlocker(self.fontSize):
+            self.family.setCurrentText(matched.family)
+            self.fontSize.setValue(matched.size)
+        self.hint.setText('自动匹配  '+matched.family+'  ·  请校对识别结果。')
+        self.matchButton.show()
+        self.canTune=True;self.blurBtn.show()
+        def rebase(state):
+            if state[5]!=current or abs(state[6]-b.size)>.051:return state
+            return state[:5]+(matched.family,self.fontSize.value())+state[7:]
+        self.draftBack=list(map(rebase,self.draftBack))
+        self.draftForward=list(map(rebase,self.draftForward))
+        self.draftNow=self.draftState()
+        self.queue()
     def toastMsg(self,text,ms=2200):
         if hasattr(self,'toast') and self.isVisible():
             self.toast.popup(text,ms)
@@ -924,13 +1004,15 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.closeAfterJob=True;e.ignore();return
         if not self.allowed():e.ignore()
         else:
+            self.glyphFinder.reset()
             self.shimmerTimer.stop();self.prefetchTimer.stop()
             if hasattr(self,'toast'):self.toast.stop()
             if self.journal:self.journal.close()
     def choose(self,images=False):
         if self.active or self.busy:return
         types='*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff'
-        path,_=QFileDialog.getOpenFileName(self,'打开图片改字' if images else '打开 PDF 或图片',str(ROOT),
+        directory=getattr(self,'lastDirectory',self.dataDir())
+        path,_=QFileDialog.getOpenFileName(self,'打开图片改字' if images else '打开 PDF 或图片',str(directory),
             f'图片 ({types})' if images else f'文档 (*.pdf {types});;图片 ({types});;PDF (*.pdf)')
         if path:self.start(path)
     def dragEnterEvent(self,e):
@@ -947,6 +1029,10 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.dropOverlay.hide()
         path=e.mimeData().urls()[0].toLocalFile()
         if not path:return
+        if Path(path).suffix.lower() in local_fonts.FORMATS:
+            self.fontLibrary([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()])
+            e.acceptProposedAction()
+            return
         if (e.modifiers()&Qt.ShiftModifier) and self.doc and path.lower().endswith('.pdf'):
             self.pageAction('import',self.index,target=path)
             self.toastMsg('已将 PDF 页面插入到当前页后')
@@ -963,6 +1049,8 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             faces.GLYPH_IMAGES.clear()
             self.inkStates.clear()
             self.pages.clear();self.src=Path(path);self.openedRaw=self.saved=raw;self.back=[];self.forward=[]
+            self.lastDirectory=self.src.resolve().parent
+            if getattr(sys,'frozen',False) and self.lastDirectory==ROOT:self.lastDirectory=self.dataDir()
             if Path(path).resolve().parent!=ROOT.resolve():
                 stamps.record_recent(self.dataDir(),path)
             self.setMode(0);self.reset(raw,0)
@@ -970,6 +1058,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.status.setText('点击图片上的文字，或拖框识别。Ctrl+S 按原尺寸另存图片。' if self.imageSize else '点文字直接修改，或拖入 PDF / 照片。Space 拖动画布 · 1–8 切工具 · F1 看快捷键。')
         except Exception as e:self.warn('打开失败，请检查文件。\n'+str(e))
     def reset(self,raw,i):
+        self.glyphFinder.reset()
         self.clearTransient()
         self.raw=raw
         if self.doc:self.doc.close()
@@ -1219,7 +1308,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         name=self.src.name+('  *' if self.raw is not self.saved else '')
         self.state.setText('正在识别…' if self.busy else '编辑中' if self.active else '有未保存的修改' if self.raw is not self.saved else '就绪')
         self.title.setText(self.title.fontMetrics().elidedText(name,Qt.ElideMiddle,320))
-        self.setWindowTitle(name+'    —    纸上 PDF 编辑器 0.9.20')
+        self.setWindowTitle(name+'    —    纸上 PDF 编辑器 '+VERSION)
     def redraw(self):
         self.z=min(self.z,12000/max(self.page.rect.height,self.page.rect.width))
         dpr=max(1,self.devicePixelRatioF())
@@ -1435,6 +1524,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
                 else:
                     b.box=b.box|r
             self.begin(b);return
+        self.glyphFinder.remember(self.index,blocks)
         self.ocr=[b for b in blocks if not any((b.box&n.box).get_area()>.45*min(n.box.get_area(),b.box.get_area()) for n in self.lines)]
         # Keep OCR groups separate from native text so the background mask
         # never erases a neighbouring PDF paragraph.
@@ -1561,6 +1651,11 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         base_qt=font(family).name.removesuffix(' Regular').removesuffix(' Bold').removesuffix(' Italic').removesuffix(' Bold')
         is_bold=('Bold' in font(family).name) or (self.active.kind=='text' and family==self.active.family and any(k in self.active.source.lower() for k in ('bold','semibold','demi','heavy','black')))
         is_italic=('Italic' in font(family).name) or (self.active.kind=='text' and family==self.active.family and ('italic' in self.active.source.lower() or 'oblique' in self.active.source.lower()))
+        if family in local_fonts.entries:
+            private=local_fonts.entries[family]
+            base_qt=private.family.replace('"','')
+            is_bold=private.bold
+            is_italic=private.italic
         use_pdf_font=(self.active.kind=='text' and family==self.active.family and getattr(self,'activeQtFont',None))
         if use_pdf_font:
             qfont=QFont()
@@ -1668,7 +1763,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
                 self.undoEdit(-1 if e.matches(QKeySequence.Undo) else 1)
                 return True
             self.captureDraft()
-            if e.key() in (Qt.Key_Return,Qt.Key_Enter) and e.modifiers()==Qt.ShiftModifier:
+            if e.key() in (Qt.Key_Return,Qt.Key_Enter) and e.modifiers() in (Qt.ShiftModifier,Qt.ShiftModifier|Qt.KeypadModifier):
                 obj.insertPlainText('\n');return True
         if obj in (getattr(self,'inline',None),getattr(self,'box',None)) and self.active and e.type()==QEvent.KeyPress:
             if self.active.cell is not None and e.key() in (Qt.Key_Tab,Qt.Key_Backtab):
@@ -1793,7 +1888,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         if b.members:
             self.kind.setText('扫描段落' if b.kind=='ocr' else '编辑段落')
             self.hint.setText(f'识别到 {len(b.members)} 行 · {b.family}　回车换行，Ctrl+Enter 应用。')
-            if b.region_lines:self.hint.setText('保留原行，右侧放不下时在空白处换行。Shift+Enter 手动换行。' if b.kind=='ocr' else '保留换行，只更新改过的行。增删换行将重新排版。')
+            if b.region_lines:self.hint.setText('规则扫描段落可自动换行，优先保留原字迹。Shift+Enter 手动换行。' if b.kind=='ocr' else '保留换行，只更新改过的行。增删换行将重新排版。')
         self.syncing=True;self.sample.hide()
         try:
             for editor in (self.box,self.inline):text_format.initialize(editor,b)
@@ -1866,6 +1961,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         return region_edit.keeps_lines(self.active,self.box.toPlainText(),self.flow.currentText(),
                                        self._boxResized and not self.expandedScan(),self.alignment.currentIndex(),self.angleSpin.value())
     def getPatch(self,nextAction):
+        if self.scanLayout is not None:return True
         if self.retuning():return True
         if self.active.kind!='ocr' or self.bg.currentText() not in ('智能修复','AI 笔画','AI 整框','AI 精细'):return True
         key=self.patchKey()
@@ -1983,6 +2079,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
                 self.scanMatch.selection=None
             self.captureDraft()
             self.scanDraft=None
+            self.scanLayout=None
             self.layoutBlocked=False
             if self.journal:self.journal.schedule()
             if self.sender() in (self.alignment,self.bg,self.inline,self.box,self.fontSize,self.family,self.flow,self.angleSpin,self.blendCheck):
@@ -1990,7 +2087,11 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             if self.unchanged():
                 self.liveFrame=pdf.Rect(self.active.cell or self.active.box)
                 self.inline.setRows(self.originalRows);self.pic=self.previewPic=self.base
+            elif (layout:=scan_paragraph.prepare(self)) is not None:
+                self.scanLayout=layout
+                if not layout.error:layout.draft(self)
             elif scan_preview.prepare(self):pass
+            elif paper_text.trailing_line(self):pass
             elif (self.active.region_lines or self.active.cell is not None) and (not self._boxResized or self.expandedScan()) and self.inline.mapped():
                 # Hold the last exact preview until the updated PDF is rendered.
                 pass
@@ -2010,6 +2111,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             elif not self.timer.isActive() or self.timer.remainingTime()>delay or delay>=450:self.timer.start(delay)
             self.applyBtn.setEnabled(True)
             if not self.inkBar.isVisible():self.info.setText('正在计算排版…')
+            self.glyphFinder.update()
     def sourceBlock(self):
         if self._boxResized and self.active.kind!='add':
             from dataclasses import replace
@@ -2023,6 +2125,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         return (self.sourceBlock(),self.box.toPlainText(),self.family.currentText(),self.fontSize.value(),self.color,self.flow.currentText(),self.bg.currentText(),patch)
     def editExtras(self):
         extra={'custom_box':bool(self._boxResized and not self.autoExpanded and not self.expandedScan())}
+        if self.scanLayout is not None:extra['scan_layout']=self.scanLayout
         extra['allow_continuation']=self.flow.currentText()=='自动续页'
         if extra['custom_box']:extra['target_box']=pdf.Rect(self.active.box)
         if (self.active.kind=='ocr' and self.scanMatch.samples and not extra['custom_box']
@@ -2071,7 +2174,9 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
                 self.previewPic=pix(p,self.z*max(1,self.devicePixelRatioF()))
                 if not n and abs(self.active.angle)<1.8:
                     frame=self.report.get('box',self.active.box)
-                    if self.report.get('preserved_members'):
+                    if self.report.get('visual_rows'):
+                        rows=self.report['visual_rows']
+                    elif self.report.get('preserved_members'):
                         from dataclasses import replace
                         b=replace(self.active,box=frame,text=self.box.toPlainText(),members=self.report['preserved_members'])
                         rows=paper_text.positions(p,b,self.report.get('tail_rows'))
@@ -2143,6 +2248,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.closeFind()
         self._eraseMode=False;self.shimmerTimer.stop()
         self.blurBtn.setChecked(False)
+        self.glyphFinder.stop()
         self.scanMatch=None
         scan_preview.reset(self)
         self.inline.setRows([]);self.originalRows=[];self.activeResource=None
@@ -2191,6 +2297,8 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             if not self.getPatch(action):return False
             records=self.inkStates.get(id(self.raw),())
             with pdf.open(stream=self.raw,filetype='pdf') as d:
+                if hasattr(self.doc,'_paper_glyphs'):
+                    d._paper_glyphs=self.doc._paper_glyphs.copy()
                 if self.retuning():
                     old=self.currentInk()
                     entry=ink_session.tune(d[self.index],self.scanMatch,self.originalRows,old,self.active)
@@ -2309,9 +2417,9 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.toastMsg('已撤销' if d<0 else '已重做',1400)
     def saveAs(self):
         if self.busy or (self.active and not self.apply('save')):return
-        directory=Path(sys.executable).resolve().parents[2] if getattr(sys,'frozen',False) and self.src.parent==ROOT else self.src.parent
+        directory=getattr(self,'lastDirectory',self.src.parent)
         filters={'PNG 图片 (*.png)':'.png','JPEG 图片 (*.jpg *.jpeg)':'.jpg','WebP 图片 (*.webp)':'.webp','PDF 文件 (*.pdf)':'.pdf'}
-        default=self.src.stem+' - 已编辑'+('' if self.imageSize else '.pdf')
+        default=copy_name(self.src,directory,bool(self.imageSize))
         path,choice=QFileDialog.getSaveFileName(self,'另存图片副本' if self.imageSize else '另存 PDF 副本',
             str(directory/default),';;'.join(filters) if self.imageSize else 'PDF 文件 (*.pdf)')
         if not path:return
@@ -2326,6 +2434,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             else:export(self.raw,self.src,path)
             if self.journal:self.journal.clean()
             self.saved=self.raw;self.controls()
+            self.lastDirectory=Path(path).resolve().parent
             name=Path(path).name[:42]
             self.status.setText('已保存副本　'+name)
             self.toastMsg('已保存副本：'+name)

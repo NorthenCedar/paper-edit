@@ -1,11 +1,49 @@
-"""Edit the end of a previously extended scan without repainting its prefix."""
+"""Edit the end of a scanned line without repainting its prefix."""
 from dataclasses import replace
+from unicodedata import category
 import pymupdf as pdf
 import ink_session,scan_match
 
+def terminal_mark(old,new):
+    """Delete or replace only the final punctuation, in either width."""
+    if len(old)<2 or not category(old[-1]).startswith('P'):return False
+    return new==old[:-1] or (new!=old and new[:-1]==old[:-1] and category(new[-1]).startswith('P'))
+
+
+def mark_left(page,model,row,x):
+    """Leave blank source columns before a mark intact even at fractional zoom."""
+    if not model or not row.scan_grid or row.source.startswith('PaperScan:'):return x
+    sample=model.samples.get(scan_match.key(row))
+    if not sample or not sample.native or row.box.x1<=x:return x
+    from engine import render
+    import numpy as np
+    a,z,left,_=render(page,sample.z,pdf.Rect(x,row.box.y0,row.box.x1,row.box.y1))
+    if a.shape[1]<4 or abs(z-sample.z)>.001:return x
+    paper=np.median(a[[0,-1]].reshape(-1,3),axis=0)
+    ink=np.flatnonzero(np.max(np.abs(a-paper),axis=(0,2))>12)
+    if not len(ink):return x
+    # Leave one source pixel for the faint antialiased edge of the old mark.
+    return max(x,(left+int(ink[0])-1)/z)
+
+
+def mark_size(row,stops):
+    """A stretched hidden prefix can report a different size from the mark."""
+    from engine import font
+    if row.source.startswith('PaperScan:') and len(stops)==len(row.text)+1:
+        unit=font(row.family).text_length(row.text[-1],fontsize=1)
+        if unit>0:
+            size=(stops[-1][1]-stops[-2][1])/unit
+            if .9*row.size<size<1.1*row.size:return size
+    return row.size
+
+
 def original_cut(row,new):
     if (row.kind!='ocr' or not row.baseline or row.score<.9 or row.cell is not None
-            or len(row.text)<4 or not new or row.text==new or row.text==new+'.'):return False
+            or not new or row.text==new or row.text==new+'.'):return False
+    # Equal-length changes normally go through CJK slot replacement, which
+    # only handles ideographs. Keep the original gap before terminal marks.
+    if terminal_mark(row.text,new) and not row.text.endswith('.'):return True
+    if len(row.text)<4:return False
     # Backspace followed by typing in the same edit is a single replacement.
     end=max(2,len(row.text)*2//3)
     retype=(new.startswith(row.text[:end]) and not new.startswith(row.text)
@@ -46,6 +84,9 @@ def restore(page,row,new,model,background,patch):
         if not g or not g.search or g.line.text+g.text!=row.text[:end]:continue
         if (abs(g.right-mapped.stops[end][1])>1 or abs(y-g.line.box.y0-g.line.baseline)>.4
                 or abs(g.left-mapped.stops[len(g.line.text)][1])>1):continue
+        # A single image may contain both tuned words and their punctuation.
+        # Keep that image in place and mask only the mark, as on a saved PDF.
+        if len(g.line.text)<n and terminal_mark(row.text,new):break
         if not replace(rec,streams=rec.streams+g.search).valid(page,contents):break
         end=len(g.line.text)
         if end<n:
@@ -55,6 +96,7 @@ def restore(page,row,new,model,background,patch):
         size=g.size
         if end<=n:break
     if drop:ink_session.update(page,[i for i in contents if i not in drop])
+    if terminal_mark(row.text,new):size=mark_size(row,mapped.stops)
     x=mapped.stops[n][1]
     scanned=not row.source.startswith('PaperScan:')
     if end>n:
@@ -63,6 +105,7 @@ def restore(page,row,new,model,background,patch):
         cut=pdf.Rect(x,row.box.y0,mapped.stops[end][1]+.1,max(row.box.y1,y+.2*size))&page.rect
         if scanned:
             cut.x1=row.box.x1;cut.y1=row.box.y1
+            if terminal_mark(row.text,new):cut.x0=mark_left(page,model,row,x)
         if page.get_text('words',clip=cut):
             erase_text(page,replace(row,box=cut,areas=(cut,)))
         if scanned and patch:
@@ -70,7 +113,7 @@ def restore(page,row,new,model,background,patch):
             from PIL import Image
             buf=io.BytesIO()
             with Image.open(io.BytesIO(patch[0])) as im:
-                start=round(im.width*(x-row.box.x0)/row.box.width)
+                start=round(im.width*(cut.x0-row.box.x0)/row.box.width)
                 im.crop((min(start,im.width-1),0,im.width,im.height)).save(buf,format='PNG')
             page.insert_image(cut,stream=buf.getvalue(),keep_proportion=False)
         else:repair(page,cut,background)
@@ -90,4 +133,4 @@ def restore(page,row,new,model,background,patch):
     if model:
         sample=model.samples.get(scan_match.key(row))
         if sample:model.samples[scan_match.key(short)]=sample
-    return short,(mapped.top,mapped.bottom,stops)
+    return short,replace(mapped,stops=stops)

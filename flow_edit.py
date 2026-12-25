@@ -130,7 +130,7 @@ def layout(page,origin,text,metric,size,target=None,alignment=None,report=None):
     if (target is not None and not origin.members and text==origin.text and '\n' not in text
             and abs(r.width-origin.box.width)<.25 and abs(size-origin.size)<.051):
         rows=[text]
-    needed=top+.16*size+(len(rows)-1)*step
+    needed=top+(.20 if rows and not rows[-1] else .16)*size+(len(rows)-1)*step
     r.y1=max(r.y1,r.y0+needed)
     if r.y1>page.rect.y1+.5:raise OverflowError('下方已到页边，请向上移动、拉宽文本框或选择「自动续页」。')
     members=map_rows(text,rows,r,top,size,origin.leading,alignment,metric,indent,

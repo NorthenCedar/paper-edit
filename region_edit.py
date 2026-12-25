@@ -2,7 +2,7 @@
 from dataclasses import replace
 import pymupdf as pdf
 import rich
-import line_tail,scan_suffix
+import line_tail,scan_suffix,scan_slots
 
 
 def native_region(lines, frame, images):
@@ -113,8 +113,7 @@ def _marks(text,styles):
 
 def keeps_lines(block,text,flow,custom_box=False,alignment=None,angle=None):
     if block.kind=='ocr' and flow=='适应原框':return False
-    slot_edit=(block.kind=='ocr' and block.baseline and len(block.text)==len(text) and block.text!=text
-               and all('\u3400'<=x<='\u9fff' for a,b in zip(block.text,text) if a!=b for x in (a,b)))
+    slot_edit=scan_slots.indices(block,text) or (len(block.region_lines)==1 and scan_slots.middle(block.region_lines[0],text))
     if (len(block.region_lines)==1 and not block.source.startswith("PaperScan:") and not scan_suffix.original_cut(block,text) and not slot_edit and block.text!=text+'.' and not (
             block.kind=='ocr' and flow=='智能排版' and len(text)>len(block.text))
             and line_tail.prefix(block.text,text) is None):return False
@@ -143,18 +142,27 @@ def fixed_lines(doc,index,block,text,family,size,color,flow,background,report,st
     touched=0;tails={};wrapped={}
     for i,old,new,style,face,pt,ink,original in changes(block,text,family,size,color,styles,blend):
         touched+=1
+        mapped=None
+        patch=patches.get(i) if isinstance(patches,dict) else None
+        if (scan_match and not style and not old.styles and not blend and flow in ('智能排版','固定字号')
+                and face==old.family and pt==old.size and ink==old.color):
+            slots=scan_slots.apply(doc[index],scan_match,old,new,patch,background,report)
+            if slots:
+                tails[i]=slots
+                bounds[i].x1=slots[2][-1][1]
+                continue
         if scan_suffix.eligible(old,new,style,face,pt,ink,flow,blend):
             restored=scan_suffix.restore(doc[index],old,new,scan_match,background,patches.get(i) if isinstance(patches,dict) else None)
             if restored:
-                old,stops=restored
+                old,mapped=restored
                 pt=old.size
                 if new==old.text:
-                    bounds[i],tails[i]=old.box,stops
+                    bounds[i],tails[i]=old.box,(mapped.top,mapped.bottom,mapped.stops)
                     continue
         kept=line_tail.eligible(old,new,style,face,pt,ink,flow,blend)
         if kept is not None:
             try:
-                bounds[i],tails[i]=line_tail.append(doc[index],old,new,kept,style,background,scan_match,report)
+                bounds[i],tails[i]=line_tail.append(doc[index],old,new,kept,style,background,scan_match,report,mapped)
             except OverflowError:
                 if old.kind!='ocr' or kept!=old.text or flow!='智能排版':raise
                 from scan_flow import extend
@@ -170,12 +178,6 @@ def fixed_lines(doc,index,block,text,family,size,color,flow,background,report,st
             bounds[i].x1=dot.x0
             continue
         info={}
-        patch=patches.get(i) if isinstance(patches,dict) else None
-        if scan_match and original and not style:
-            slots=scan_match.replace_same(doc[index],old,new,patch,report)
-            if slots:
-                tails[i]=slots
-                continue
         _,extra=edit(doc,index,old,new,face,pt,ink,flow,background,patch,
                      report=info,styles=style,blend=blend,scan_match=scan_match,
                      scan_line=old.kind=='ocr' and len(new)>len(old.text) and not blend)

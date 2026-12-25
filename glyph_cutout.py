@@ -23,7 +23,7 @@ def _extract_rgba_glyph(orig_rgb, combined, x0, y0, x1, y1, bg_rgb=None):
     return np.dstack([sub_rgb, alpha])
 
 
-def segment_glyphs(orig_rgb, old_text):
+def segment_glyphs(orig_rgb, old_text, limit=40):
     """Segment a single-line high-res crop into 1-to-1 RGBA cutouts for each non-space char.
     Returns (glyph_list, median_gap, word_left, baseline_y, median_h) or None if not cleanly segmentable."""
     import cv2
@@ -31,7 +31,7 @@ def segment_glyphs(orig_rgb, old_text):
 
     chars = [c for c in old_text if not c.isspace()]
     n = len(chars)
-    if n < 2 or n > 40:
+    if n < 2 or n > limit:
         return None
     h, w = orig_rgb.shape[:2]
     if min(h, w) < 10:

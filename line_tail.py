@@ -60,7 +60,7 @@ def _searchable_prefix(page,row,kept,mapped,x,y):
                      morph=(pt,pdf.Matrix((x-start)/width,1)),render_mode=3)
 
 
-def append(page,row,new,kept,style,background,scan_match=None,report=None):
+def append(page,row,new,kept,style,background,scan_match=None,report=None,mapped=None):
     from engine import font,faces
     from region_edit import dot_box,erase_dot,_styles
     from native_spans import _remove_tail
@@ -78,8 +78,9 @@ def append(page,row,new,kept,style,background,scan_match=None,report=None):
                 raise ValueError('无法单独移除句号，请缩小框选范围。')
             rect=pdf.Rect(info['preserved_members'][0][2])
     original=replace(row,text=kept,box=rect,members=(),region_lines=())
-    mapped=None
-    if row.kind=='ocr' and kept==row.text:
+    # A restored prefix already has measured stops. Re-reading the newly
+    # written search layer here would redistribute them across the line.
+    if mapped is None and row.kind=='ocr' and kept==row.text:
         mapped=getattr(page.parent,'_scanStops',{}).get((tuple(rect),kept))
     if mapped is None:mapped=positions(page,original)[0]
     x=mapped.stops[-1][1]
@@ -93,7 +94,7 @@ def append(page,row,new,kept,style,background,scan_match=None,report=None):
     tail,marks=rich.normalize(suffix,_styles(style,len(kept),len(new)))
     metrics=faces.measure_face(font(row.family),None if marks else src)
     advances=[metrics.text_length('    ' if c=='\t' else c,fontsize=size) for c in suffix]
-    if row.kind=='ocr' and not row.source.startswith('PaperScan:'):
+    if row.kind=='ocr' and not row.scan_grid and not row.source.startswith('PaperScan:'):
         # OCR measures the edge of the last stroke, not its side bearing.
         x+=size*.045
     end=x+sum(advances)

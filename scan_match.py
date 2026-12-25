@@ -1,5 +1,5 @@
 """Per-selection scan samples. No source bitmaps are written to the history or disk."""
-from dataclasses import dataclass,replace
+from dataclasses import dataclass,replace,field
 from functools import lru_cache
 from io import BytesIO
 import json,math
@@ -7,6 +7,7 @@ import cv2 as cv
 import numpy as np
 from PIL import Image,ImageFont
 import glyph_cutout
+import local_fonts
 from engine import FONTS,pdf,fontpath,font,render
 
 
@@ -44,8 +45,8 @@ def key(b):
 
 
 @lru_cache(36)
-def _face(name):
-    return ImageFont.truetype(fontpath(name),64)
+def _face(name,px=64):
+    return ImageFont.truetype(fontpath(name),px)
 
 
 @lru_cache(1000)
@@ -69,8 +70,10 @@ def rank(samples,prior):
     cjk=han(chars[0])
     target=np.stack([normalized(samples[ch]) for ch in chars])
     scores=[]
-    for name in FONTS:
-        if name.isascii()==cjk:continue
+    for name in tuple(FONTS):
+        if name in local_fonts.entries:
+            if not local_fonts.supports(name,chars):continue
+        elif local_fonts.is_cjk(name)!=cjk:continue
         try:
             masks=[_mask(name,ch) for ch in chars]
             if any(m is None for m in masks):continue
@@ -106,6 +109,12 @@ class Sample:
     choices:list
     weight:float
     scale:float=0.
+    grid:tuple=()
+    resolution:float=0.
+    native:tuple=()
+    bearings:dict=field(default_factory=dict)
+    cell_top:int|None=None
+    sampling:int=1
 
 
 def _residual_blur(coverage):
@@ -234,13 +243,23 @@ def _finish(alpha,blur,weight,z):
 
 
 def _sample(page,row):
+    result=_segmented(page,row)
+    if result and result.native and result.sigma<=.3:return result
+    if (row.kind=='ocr' and row.score>=.82 and abs(row.angle)<1.8
+            and row.box.height>=6 and not row.box.is_empty):
+        import scan_small
+        return scan_small.match(page,row) or result
+    return result
+
+
+def _segmented(page,row):
     if (row.kind!='ocr' or abs(row.angle)>=1.8 or row.score<.82 or
-            not 2<=len(row.text)<=45 or '\n' in row.text or row.box.height<6):return
+            not 2<=len(row.text)<=80 or '\n' in row.text or row.box.height<6):return
     if row.box.is_empty or row.box.width<4:return
     z=min(4.,2000/row.box.width,180/row.box.height)
     if z<1.5:return
-    a,z,_,y=render(page,z,row.box)
-    seg=glyph_cutout.segment_glyphs(a,row.text)
+    a,z,x,y=render(page,z,row.box)
+    seg=glyph_cutout.segment_glyphs(a,row.text,limit=80)
     if not seg:return
     border=np.vstack((a[0],a[-1]))
     bg=np.median(border,axis=0)
@@ -279,14 +298,18 @@ def _sample(page,row):
             low=cv.GaussianBlur(mask,(0,0),1.15)
             samples[ch]=cv.addWeighted(mask,1+gain,low,-gain,0)
     grain=min(5.,float(np.median(np.abs(border-bg)))*1.48)
-    return Sample(face,samples,float(np.median(heights)),float(np.median(centers)),ink,
-                  sigma,grain,z,choices,weight,scale)
+    import scan_slots
+    grid,resolution=scan_slots.measure(page,row,seg[0],x,z)
+    result=Sample(face,samples,float(np.median(heights)),float(np.median(centers)),ink,
+                  sigma,grain,z,choices,weight,scale,grid,resolution)
+    return scan_slots.calibrate(page,row,result)
 
 
 class Collection:
     """Captured at edit start, scoped to this selection, shared by preview and apply."""
     def __init__(self):
         self.samples={}
+        self.borrowed={}
         self.records=()
         self.choice=None
         self.captures=None
@@ -406,17 +429,72 @@ class Collection:
         self.primary=self.samples.get(key(main))
         def matched(b):
             s=self.samples.get(key(b))
-            return replace(b,family=s.family) if s else b
-        family=self.primary.family if self.primary else block.family
-        return replace(block,family=family,region_lines=tuple(map(matched,block.region_lines)))
+            if not s:return b
+            return replace(b,family=s.family,scan_grid=s.grid,size=s.grid[1] if s.grid else b.size)
+        base=matched(main)
+        return replace(block,family=base.family,size=base.size,region_lines=tuple(map(matched,block.region_lines)))
 
     def glyph(self,s,ch):
         if self.choice is not None and self.choice!=s.family:return None
         if ch in s.glyphs:return s.glyphs[ch]
         for other in self.samples.values():
-            if (other.family==s.family and abs(other.height/s.height-1)<.14
+            if (other.family==s.family and abs(other.height/s.height-1)<.14 and abs(other.z/s.z-1)<.05
                     and max(abs(x-y) for x,y in zip(other.color,s.color))<32 and ch in other.glyphs):
                 return other.glyphs[ch]
+        entry=self.borrowed.get((id(s),ch))
+        if entry:return entry[1]
+
+    def origins(self):
+        return {ch:item[0] for (_,ch),item in self.borrowed.items()}
+
+    def borrow(self,donor,needed,number,confidence=0.):
+        """Keep only verified ink masks. No page, paper or surrounding cells."""
+        changed=False
+        for s in self.samples.values():
+            if (not local_fonts.is_cjk(s.family) or not local_fonts.is_cjk(donor.family)
+                    or max(abs(int(x)-int(y)) for x,y in zip(s.color,donor.color))>32
+                    or abs(donor.weight-s.weight)>.16
+                    or abs(donor.sigma/donor.z-s.sigma/s.z)>.36):continue
+            # When neither line matches an installed font, the nearest local
+            # face can vary between lines. Require independent agreement on
+            # the physical grid and the shortlist before accepting a cutout.
+            related=bool(not s.native and not donor.native and confidence>=.97
+                         and s.grid and donor.grid and s.resolution and donor.resolution
+                         and abs(s.grid[1]/donor.grid[1]-1)<.025
+                         and abs(s.center-donor.center)<.08*s.grid[1]
+                         and len(set(s.choices[:3]).intersection(donor.choices[:3]))>=2
+                         and s.family in donor.choices[:3] and donor.family in s.choices[:3])
+            if s.family!=donor.family and not related:continue
+            if s.native and donor.native:
+                if s.native[0]!=donor.native[0] or abs(donor.z/s.z-1)>.07:continue
+            elif (s.native or donor.native or abs(donor.height/s.height-1)>.09
+                  or abs(donor.z/s.z-1)>.05):continue
+            for c in needed.intersection(donor.glyphs):
+                if not han(c) or self.glyph(s,c) is not None:continue
+                mask=donor.glyphs[c]
+                if not donor.native:
+                    # Without a verified grid, also check the isolated shape
+                    # against the OCR label before trusting the cutout.
+                    ref=_mask(s.family,c)
+                    if ref is None or min(mask.shape)<10:continue
+                    score=cv.matchTemplate(normalized(mask),normalized(ref),cv.TM_CCOEFF_NORMED)
+                    if score[0,0]<(.63 if related else .72):continue
+                if len(self.borrowed)>=256:return changed
+                self.borrowed[id(s),c]=(number,mask.copy(),donor.bearings.get(c))
+                changed=True
+        return changed
+
+    def placed(self,b,box):
+        """Place scanner-resolution rows on physical pixel boundaries."""
+        s=self.samples.get(key(b))
+        if not s or not s.native:return box
+        z=s.z
+        h=round(box.height*z)
+        top=round((box.y0+box.y1)*.5*z-h*.5)
+        def edge(x):
+            u=x*z
+            return round(u)/z if abs(u-round(u))<.01 else x
+        return pdf.Rect(edge(box.x0),top/z,edge(box.x1),(top+h)/z)
 
     def raster(self,b,text,size):
         s=self.samples.get(key(b))
@@ -429,7 +507,7 @@ class Collection:
         if width*z<2 or any(font(b.family).text_length(c,fontsize=size)*z<1.1 for c in set(text)):return
         if width*z>4800:return
         height=min(size,s.height)
-        latin=face.isascii()
+        latin=not local_fonts.is_cjk(face) or (face in local_fonts.entries and b.text.isascii())
         if latin:height=1.22*size
         blur,stroke,percent=self.tuning
         zoom=1+percent/100
@@ -444,26 +522,47 @@ class Collection:
             left,right=round(x*z),round((x+step)*z);x+=step
             if c==' ':continue
             raw=self.glyph(s,c)
-            if not han(c):
+            native=s.native if face==s.family else ()
+            if (native and s.cell_top is not None and raw is None and zoom==1
+                    and right-left==len(alpha)==native[0]):
+                from scan_small import cell,printed
+                alpha[:,left:right]=printed(cell(face,native[0],c,s.cell_top,s.sampling),s.weight,s.sigma)
+                made+=1
+                continue
+            if native and raw is not None and zoom==1:
+                loan=self.borrowed.get((id(s),c))
+                bearing=loan[2] if loan and loan[1] is raw else next((
+                    o.bearings[c] for o in self.samples.values() if o.glyphs.get(c) is raw
+                    and c in o.bearings and o.native[0]==native[0]),None)
+                if bearing:
+                    dx,dy=bearing
+                    dy+=round((height*.5-s.center+native[1])*z)
+                    h,w=raw.shape
+                    if 0<=dy<=len(alpha)-h and dx+w<=right-left:
+                        alpha[dy:dy+h,left+dx:left+dx+w]=raw
+                        used+=1
+                        continue
+            if not han(c) or (native and raw is None):
                 # Retain the punctuation bearing and Latin baseline, including descenders.
-                f=_face(face)
+                f=_face(face,native[0] if native else 64)
                 l,t,r,bottom=f.getbbox(c,anchor='ls')
                 mask=f.getmask(c,mode='L')
                 if not min(mask.size):return
                 a=np.asarray(mask,dtype=np.uint8).reshape(mask.size[::-1])
                 if not a.any():return
                 u,v,w0,h0=cv.boundingRect(a)
-                scale=(s.scale if latin and s.scale and face==s.family else size*z/64)*zoom
+                scale=(1. if native else s.scale if latin and s.scale and face==s.family else size*z/64)*zoom
                 width_px=max(1,right-left)
                 w=max(1,min(width_px,round(w0*scale)))
                 hh=max(1,min(alpha.shape[0],round(h0*scale)))
                 dx=max(0,min(width_px-w,round((u+l)*scale+(1-zoom)*width_px/2)))
                 baseline=height*.5+size*.34 if latin else height*.5-s.center
+                if native:baseline+=native[1]
                 dy=max(0,min(alpha.shape[0]-hh,round(baseline*z+(t+v)*scale)))
                 if raw is None:
                     made+=1
                     m=cv.resize(a[v:v+h0,u:u+w0],(w,hh),interpolation=cv.INTER_AREA)
-                    if latin and face==s.family:m=_weighted_mask(m,s.weight)
+                    if (latin or native) and face==s.family:m=_weighted_mask(m,s.weight)
                     if s.sigma>.3:m=cv.GaussianBlur(m,(0,0),s.sigma,borderType=cv.BORDER_CONSTANT)
                 else:
                     used+=1
@@ -502,7 +601,7 @@ class Collection:
         data=self.raster(b,text,size)
         if not data:return False
         png,width,height,dy,used,made=data
-        box=pdf.Rect(x,y+dy-height/2,x+width,y+dy+height/2)
+        box=self.placed(b,pdf.Rect(x,y+dy-height/2,x+width,y+dy+height/2))
         if not page.rect.contains(box) or (b.cell is not None and not b.cell.contains(box)):return False
         from ink_session import insert
         insert(page,box,png,self,b,text,size)
@@ -511,45 +610,3 @@ class Collection:
             report['reused']=report.get('reused',0)+used
             report['synthesized']=report.get('synthesized',0)+made
         return True
-
-
-    def replace_same(self,page,row,new,patch,report):
-        """Replace only the differing CJK slots. Keep intervening ink intact."""
-        from paper_text import positions
-        from line_tail import _searchable_prefix
-        if (not patch or len(new)!=len(row.text) or key(row) not in self.samples
-                or not row.baseline or row.score<.9 or any(ord(c)>65535 for c in new)):return
-        slots=[i for i,(a,b) in enumerate(zip(row.text,new)) if a!=b]
-        if not slots or len(slots)>24 or not all(han(row.text[i]) and han(new[i]) for i in slots):return
-        if page.get_text('words',clip=row.box):return
-        if not all(font(row.family).has_glyph(ord(c),fallback=0) for c in new):return
-        mapped=positions(page,row)[0]
-        if len(mapped.stops)!=len(new)+1:return
-        clean=Image.open(BytesIO(patch[0])).convert('RGB')
-        scale=clean.width/row.box.width
-        edits=[]
-        for i in slots:
-            x=mapped.stops[i][1];right=mapped.stops[i+1][1]
-            if not .84*row.size<=right-x<=1.22*row.size:return
-            data=self.raster(row,new[i],row.size)
-            if not data:return
-            png,w,h,dy,used,made=data
-            y=row.box.y0+row.baseline+dy
-            rect=pdf.Rect(x,row.box.y0,right,row.box.y1)
-            glyph=pdf.Rect(x,y-h/2,right,y+h/2)
-            if not (row.box+(-.3,-.3,.3,.3)).contains(glyph):return
-            a,b=[round((u-row.box.x0)*scale) for u in (x,right)]
-            if b<=a:return
-            buf=BytesIO()
-            clean.crop((a,0,b,clean.height)).save(buf,format='PNG')
-            edits.append((rect,buf.getvalue(),glyph,png,used,made,new[i]))
-        from ink_session import insert
-        for rect,bg,glyph,png,used,made,char in edits:
-            page.insert_image(rect,stream=bg,keep_proportion=False)
-            insert(page,glyph,png,self,row,char,row.size)
-            if report is not None:
-                report['reused']=report.get('reused',0)+used
-                report['synthesized']=report.get('synthesized',0)+made
-        _searchable_prefix(page,row,new,mapped,mapped.stops[-1][1],row.box.y0+row.baseline)
-        mark(page,mapped.stops[0][1],mapped.stops[-1][1],row.box.y0+row.baseline)
-        return mapped.top,mapped.bottom,mapped.stops

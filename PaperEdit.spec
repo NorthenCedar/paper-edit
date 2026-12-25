@@ -2,7 +2,7 @@
 from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_dynamic_libs
 
-datas = [('练习册.pdf', '.'), ('表格练习.pdf', '.'), ('paper.png', '.'), ('models/lama_fp32.onnx', 'models')]
+datas = [('练习册.pdf', '.'), ('表格练习.pdf', '.'), ('paper.png', '.'), ('bundled_fonts', 'bundled_fonts'), ('models/lama_fp32.onnx', 'models')]
 binaries = []
 datas += collect_data_files('rapidocr_onnxruntime')
 binaries += collect_dynamic_libs('pymupdf')
