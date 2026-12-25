@@ -212,6 +212,8 @@ def prepare(h):
             or h.inkPreview is not None or abs(h.angleSpin.value())>=1.8
             or (h._boxResized and not h.expandedScan())):return
     lines=b.region_lines
+    import region_edit
+    if region_edit._same_row_region(b):return
     text=h.box.toPlainText()
     if not text or text==b.text:return
     if text.startswith(b.text) and not text[len(b.text):].strip('\n'):

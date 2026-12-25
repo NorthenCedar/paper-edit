@@ -163,11 +163,14 @@ def _outer_ring_paper(patch,source,roi):
     ring_px=source[y0:y1,x0:x1][ring_mask].astype(float)
     if len(ring_px)<24:return None
     base=np.median(ring_px,axis=0)
-    clean=ring_px[np.max(np.abs(ring_px-base),axis=1)<=16]
-    if len(clean)>=.65*len(ring_px) and np.percentile(np.max(np.abs(clean-base),axis=1),94)<=6:
-        fill_col=np.clip(np.rint(np.median(clean,axis=0)),0,255).astype('uint8')
-        return np.broadcast_to(fill_col,patch.shape).copy()
-    return None
+    clean=ring_px[np.max(np.abs(ring_px-base),axis=1)<=14]
+    if len(clean)<.82*len(ring_px) or np.percentile(np.max(np.abs(clean-base),axis=1),94)>5:
+        return None
+    pborder=np.vstack((patch[0],patch[-1],patch[:,0],patch[:,-1])).astype(float)
+    if np.median(np.max(np.abs(pborder-base),axis=1))>7:
+        return None
+    fill_col=np.clip(np.rint(np.median(clean,axis=0)),0,255).astype('uint8')
+    return np.broadcast_to(fill_col,patch.shape).copy()
 
 def smooth_paper(patch,mask,source=None,roi=None):
     # Fit a plane through unmasked paper, only accept it on very smooth surfaces.
@@ -188,9 +191,7 @@ def smooth_paper(patch,mask,source=None,roi=None):
         base=np.median(border,axis=0)
         if (base.min()<225 or np.percentile(residual,94)>7 or
                 np.percentile(np.max(abs(obs-base),axis=1),99.5)>14):
-            if np.percentile(residual,88)<=4.5:
-                return _outer_ring_paper(patch,source,roi)
-            return None
+            return _outer_ring_paper(patch,source,roi)
         return _match_tone_and_grain(patch,np.broadcast_to(base,patch.shape),mask)
     plane=coefs[0]+np.arange(w)[None,:,None]*coefs[1]+np.arange(h)[:,None,None]*coefs[2]
     return np.clip(np.rint(plane),0,255).astype('uint8')

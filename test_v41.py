@@ -52,17 +52,21 @@ QTest.keyClick(w.inline, Qt.Key_1)
 QTest.keyClick(w.inline, Qt.Key_8)
 app.processEvents()
 assert w.inline.toPlainText().startswith('纸上练习册 18'), repr(w.inline.toPlainText())
-# Undo back to original text, then delete '02' AND '/' (even removing newlines -> '纸上练习册')
-w.box.setPlainText('纸上练习册')
-w.timer.stop(); w.preview()
-for _ in range(400):
+# Step-by-step Backspace from '纸上练习册\n/\n02' -> '纸上练习册\n/\n0' -> '纸上练习册\n/\n' -> '纸上练习册\n/' -> '纸上练习册\n' -> '纸上练习册'
+# EVERY SINGLE intermediate step must remain unblocked and mapped (never trigger yellow error box / scroll away)!
+w.box.setPlainText('纸上练习册\n/\n02')
+for step_txt in ('纸上练习册\n/\n0', '纸上练习册\n/\n', '纸上练习册\n/', '纸上练习册\n', '纸上练习册'):
+    w.box.setPlainText(step_txt)
+    w.timer.stop(); w.preview()
+    for _ in range(400):
+        app.processEvents()
+        if not w.job: break
+        time.sleep(0.02)
     app.processEvents()
-    if not w.job: break
-    time.sleep(0.02)
-app.processEvents()
-assert not w.layoutBlocked, f'Deleting / and 02 should NOT fail: {w.info.text()}'
+    assert not w.layoutBlocked, f'Step {step_txt!r} hit layoutBlocked: {w.info.text()}'
+    assert w.inline.mapped(), f'Step {step_txt!r} lost mapped inline rows! info={w.info.text()}'
 # Verify smooth_paper was used (no LaMa smears!) and pixels where '/' & '02' sat are spotless paper!
-assert all(v[1] == '底色拟合' for v in w.patches.values()), f'Expected smooth paper fit, got { {k: v[1] for k, v in w.patches.items()} }'
+assert w.patches and all(v[1] == '底色拟合' for v in w.patches.values()), f'Expected smooth paper fit, got { {k: v[1] for k, v in w.patches.items()} }'
 assert w.apply()
 app.processEvents()
 # Inspect actual committed PDF pixels in the erased '/' (x=139..150) and '02' (x=171..190) regions!

@@ -1,7 +1,7 @@
 import sys,os,traceback
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
-VERSION='1.0.1'
+VERSION='1.0.2'
 VISIBLE_MODES=(0,2,3,4,5,6,7,8)
 os.chdir(ROOT)
 (ROOT/'tmp').mkdir(exist_ok=True)
