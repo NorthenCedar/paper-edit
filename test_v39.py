@@ -28,8 +28,10 @@ app.processEvents()
 # 1. PageList focused -> tool keys 1-8 and Space pan still reach Editor!
 w.pages.setFocus()
 app.processEvents()
+QTest.keyClick(w.pages, Qt.Key_7)
+assert w.mode == 7, f'Expected mode 7 (擦除 / 脱敏) when pressing 7 while PageList focused, got {w.mode}'
 QTest.keyClick(w.pages, Qt.Key_8)
-assert w.mode == 7, f'Expected mode 7 (擦除区域) when pressing 8 while PageList focused, got {w.mode}'
+assert w.mode == 8, f'Expected mode 8 (标注 / 打勾) when pressing 8 while PageList focused, got {w.mode}'
 QTest.keyClick(w.pages, Qt.Key_1)
 assert w.mode == 0, f'Expected mode 0 (改文字) when pressing 1 while PageList focused, got {w.mode}'
 QTest.keyPress(w.pages, Qt.Key_Space)

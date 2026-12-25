@@ -1,6 +1,6 @@
 """UI polish widgets and helpers: Toast pill, DropOverlay, visual FontCombo, PageCache."""
 from collections import OrderedDict
-from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, QRectF
+from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, QRectF, Signal
 from PySide6.QtGui import QFont, QColor, QPainter, QPen, QBrush
 from PySide6.QtWidgets import (QLabel, QGraphicsOpacityEffect, QWidget, QDialog,
                                QVBoxLayout, QHBoxLayout, QTabWidget, QScrollArea,
@@ -163,6 +163,157 @@ class DropOverlay(QWidget):
         p.drawText(r.adjusted(0, 22, 0, 22), Qt.AlignCenter, sub)
         p.end()
 
+def attach_key_badge(button, text):
+    """Attach a subtle right-aligned monospace hotkey hint inside a left-rail tool button."""
+    lay = QHBoxLayout(button)
+    lay.setContentsMargins(0, 0, 8, 0)
+    lay.addStretch(1)
+    tag = QLabel(str(text), button)
+    tag.setAttribute(Qt.WA_TransparentForMouseEvents)
+    tag.setStyleSheet('color:rgba(222,235,223,125);font:11px Consolas;background:transparent;border:none;padding:0')
+    lay.addWidget(tag)
+    button._keyBadge = tag
+    return button
+
+
+class SplitPreview(QWidget):
+    """Interactive Before / After split-swipe preview widget for live typography & scan tuning."""
+    clicked = Signal()
+
+    def __init__(self, parent=None, interactive=True):
+        super().__init__(parent)
+        self._before = None
+        self._after = None
+        self._changed = False
+        self._split = 0.5
+        self._interactive = interactive
+        self._dragged = False
+        self._downX = None
+        self.setMouseTracking(True)
+        if interactive:
+            self.setCursor(Qt.SplitHCursor)
+
+    def setPixmap(self, pm):
+        self._before = pm
+        self._after = pm
+        self._changed = False
+        self.update()
+
+    def setPair(self, before_pm, after_pm, changed=True, split=None):
+        was_changed = self._changed
+        self._before = before_pm
+        self._after = after_pm
+        self._changed = bool(changed and before_pm is not None and after_pm is not None)
+        if split is not None:
+            self._split = max(0.0, min(1.0, float(split)))
+        elif not self._changed:
+            self._split = 0.0
+        elif not was_changed and self._changed:
+            self._split = 0.5
+        self.update()
+
+    def setSplit(self, ratio):
+        self._split = max(0.0, min(1.0, float(ratio)))
+        self.update()
+
+    def splitRatio(self):
+        return self._split
+
+    def _update_split_from_x(self, x):
+        w = max(1, self.width() - 8)
+        self._split = max(0.02, min(0.98, (x - 4) / w))
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        if self._interactive and self._changed:
+            if self._downX is not None and abs(e.position().x() - self._downX) > 4:
+                self._dragged = True
+            self._update_split_from_x(e.position().x())
+        super().mouseMoveEvent(e)
+
+    def mousePressEvent(self, e):
+        if self._interactive and e.button() == Qt.LeftButton:
+            self._downX = e.position().x()
+            self._dragged = False
+            if self._changed:
+                self._update_split_from_x(self._downX)
+            return
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if self._interactive and e.button() == Qt.LeftButton:
+            was_click = not self._dragged
+            self._downX = None
+            self._dragged = False
+            if was_click:
+                self.clicked.emit()
+            return
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setBrush(QColor('#ffffff'))
+        p.setPen(QPen(QColor('#d2dbd0' if self._interactive else '#6fa27e'), 1.0))
+        p.drawRoundedRect(r, 5, 5)
+        pm = self._after or self._before
+        if pm is None or pm.isNull():
+            p.end()
+            return
+        inner = self.rect().adjusted(4, 3, -4, -3)
+        dpr = pm.devicePixelRatioF() or 1.0
+        lw = max(1.0, pm.width() / dpr)
+        lh = max(1.0, pm.height() / dpr)
+        sc = min(inner.width() / lw, inner.height() / lh)
+        dw, dh = lw * sc, lh * sc
+        dx = inner.left() + (inner.width() - dw) * 0.5
+        dy = inner.top() + (inner.height() - dh) * 0.5
+        target = QRectF(dx, dy, dw, dh)
+
+        if not self._changed or self._before is None or self._before.isNull():
+            p.drawPixmap(target, pm, QRectF(pm.rect()))
+            p.end()
+            return
+
+        sx = self.rect().left() + 4 + (self.rect().width() - 8) * self._split
+        # Left clip: original ("原稿")
+        p.save()
+        p.setClipRect(QRectF(inner.left(), inner.top(), max(0.0, sx - inner.left()), inner.height()))
+        p.drawPixmap(target, self._before, QRectF(self._before.rect()))
+        p.restore()
+        # Right clip: live edited preview ("改后")
+        p.save()
+        p.setClipRect(QRectF(sx, inner.top(), max(0.0, inner.right() - sx + 1), inner.height()))
+        p.drawPixmap(target, self._after, QRectF(self._after.rect()))
+        p.restore()
+
+        # Crisp emerald vertical swipe divider & center grip dot
+        p.setPen(QPen(QColor('#266b3b'), 1.5))
+        p.drawLine(int(round(sx)), inner.top(), int(round(sx)), inner.bottom())
+        cy = inner.center().y()
+        p.setBrush(QColor('#266b3b'))
+        p.setPen(QPen(QColor('#ffffff'), 1.2))
+        p.drawEllipse(QRectF(sx - 5.5, cy - 5.5, 11, 11))
+
+        # Subtle corner tags so user immediately knows left=原稿, right=改后
+        if inner.height() >= 34:
+            tag_f = QFont('Microsoft YaHei UI', 8)
+            p.setFont(tag_f)
+            if sx - inner.left() > 34:
+                tr = QRectF(inner.left() + 2, inner.top() + 2, 30, 15)
+                p.setPen(Qt.NoPen); p.setBrush(QColor(28, 42, 34, 155))
+                p.drawRoundedRect(tr, 3, 3)
+                p.setPen(QColor('#ffffff')); p.drawText(tr, Qt.AlignCenter, '原稿')
+            if inner.right() - sx > 34:
+                tr = QRectF(inner.right() - 32, inner.top() + 2, 30, 15)
+                p.setPen(Qt.NoPen); p.setBrush(QColor(38, 107, 59, 175))
+                p.drawRoundedRect(tr, 3, 3)
+                p.setPen(QColor('#ffffff')); p.drawText(tr, Qt.AlignCenter, '改后')
+        p.end()
+
+
 class PageCache:
     """Bounded LRU cache for rendered QPixmap pages."""
     def __init__(self, capacity=8):
@@ -185,9 +336,11 @@ class PageCache:
         self._store.clear()
 
 SHORTCUT_GROUPS = [
-    ('文档与查找', [
+    ('文档、剪贴板与查找', [
         ('Ctrl + O', '打开 PDF 或图片'),
-        ('Ctrl + S', '另存 PDF 副本（保留原件）'),
+        ('Ctrl + V', '粘贴剪贴板截图直接改字（或选择插入当前页）'),
+        ('Ctrl + Shift + V', '将剪贴板图片直接作为插图贴到当前页'),
+        ('Ctrl + S', '另存 PDF / 原尺寸图片副本（保留原件）'),
         ('Ctrl + Z / Ctrl + Y', '撤销 / 重做'),
         ('Ctrl + F / Ctrl + H', '查找 / 查找并替换（含扫描件、图片、倾斜字）'),
         ('F3 / Shift + F3', '跳到下一处 / 上一处匹配'),
@@ -202,11 +355,11 @@ SHORTCUT_GROUPS = [
         ('鼠标中键拖动', '任意时刻拖动画布平移'),
         ('点击缩放百分比', '弹出适宽 / 适页 / 50%–200% 快捷菜单'),
     ]),
-    ('工具切换（空闲时直接按数字键）', [
-        ('1 / 2', '改文字 / 框选多段'),
-        ('3 / 4', '框选改字（含手写/倾斜/复杂底图）/ 加文字'),
-        ('5 / 6', '换图 / 改表格'),
-        ('7 / 8', '移动对象 / 擦除区域（无痕抹除水印、污点、日期）'),
+    ('工具切换（与左侧栏 1–8 严格一一对应）', [
+        ('1 / 2', '改文字 / 框选改字（含手写、倾斜、复杂底图）'),
+        ('3 / 4', '加文字 / 换图'),
+        ('5 / 6', '改表格 / 移动对象'),
+        ('7 / 8', '擦除与安全脱敏 / 标注与表单打勾（高亮、框注、箭头、✓/✗/○）'),
     ]),
     ('编辑与无痕校对', [
         ('Enter / Ctrl + Enter', '单行应用 / 段落应用修改'),
@@ -214,27 +367,25 @@ SHORTCUT_GROUPS = [
         ('Esc', '放弃编辑、取消拖动、退出吸色或关闭查找栏'),
         ('Ctrl + B / I', '加粗 / 斜体'),
         ('Ctrl + U / Ctrl + Shift + X', '下划线 / 删除线'),
-        ('按住 \\ 键', '非输入焦点时快速对比原稿，松开恢复预览'),
+        ('按住 \\ 键 / 滑块对比', '对比原稿；在右侧预览图左右滑移可实时分屏对比原稿与改后'),
         ('Tab / Shift + Tab', '改表格时切换下一格 / 上一格'),
         ('纸面右键菜单', '快速编辑、复制识别文字、无痕擦除或插入印章'),
     ]),
 ]
 
 TIPS_ITEMS = [
-    ('图片直接改字与全篇字形复用',
-     '可直接打开 JPG / PNG / WebP 截图或扫描件修改文字，编辑时自动保留未改动原像素，并优先从本行、本页或文档其余页面借用真实原字迹；按 Ctrl+S 默认按原像素尺寸另存，未改动区域 0 像素变化。'),
+    ('剪贴板截图 Ctrl+V 一键改字',
+     '微信、QQ 或系统截图后切回「纸上」直接按 Ctrl+V，即可立即打开截图改字并按原像素尺寸另存；按 Ctrl+Shift+V 可直接将截图作为插图贴到当前页。'),
+    ('实时原稿 / 改后分屏对比',
+     '编辑文字或调节「模糊度 / 粗细」时，在右侧预览窗左右移动鼠标即可滑动分屏线，实时对比「原稿」与「改后」笔画边缘差异。'),
+    ('无痕擦除 vs 彻底涂黑脱敏（快捷键 7）',
+     '「擦除 / 脱敏」提供两种模式：① 无痕视觉擦除（LaMa 纹理修补，适合去水印、污点）；② 安全涂黑脱敏（物理销毁选区内的 PDF 文本流与底层图片像素，适合隐藏身份证号、手机号与金额）。'),
+    ('轻量标注与表单打勾（快捷键 8）',
+     '切到「标注 / 打勾」后，可在右侧选择荧光高亮、矩形框注、矢量箭头，或单击表单方框直接打勾 ✓、打叉 ✗、画圈 ○，全部导出为高清矢量路径。'),
     ('8 款内置免费商用字体与本地字体库',
-     '已内置思源黑体/宋体及粗体、霞鹜文楷、马善政毛笔楷书、站酷快乐体与小薇体（SIL OFL 1.1 免费商用）；点击右侧「本地字体库」或直接把 TTF / OTF / TTC 字体文件拖进窗口即可免安装导入并自动匹配。'),
-    ('无痕替换复杂背景、手写体与倾斜文字',
-     '遇到复杂纹理、渐变照片、手写笔记或倾斜文字时，使用「框选改字」（快捷键 3）紧贴文字拖框即可自动检测角度并扶正识别；右侧栏支持「模糊度 / 粗细」微调、「角度微调（±45°）」与勾选「融入质感」。'),
-    ('精准配色与一键擦除',
-     '点击右侧栏文字颜色旁的吸管按钮，可直接在纸面任意位置吸取原稿墨色；想去掉水印、污点、日期或多余文字时，切到「擦除区域」（快捷键 8）直接拖框即可用本地 LaMa 无痕抹除。'),
+     '已内置思源黑体/宋体及粗体、霞鹜文楷、马善政毛笔楷书、站酷快乐体与小薇体（SIL OFL 1.1 免费商用）；点击右侧「本地字体库」或直接拖入 TTF / OTF / TTC 即可免安装导入并自动匹配。'),
     ('常用签名与透明印章库',
      '点击顶部「插图」→「导入签名 / 印章（自动去白底）」，可将手机拍的白纸签名或红章自动转为透明底 PNG，并存入本地图章库随时一键复用。'),
-    ('多页批量管理与高清导出',
-     '在左侧页面缩略图按住 Ctrl / Shift 可多选页面，右键支持批量顺/逆时针旋转 90°、提取所选页为新 PDF、批量删除，或将当前页导出为高清 PNG / JPG。'),
-    ('隐私安全提示',
-     '图片、扫描件与轮廓字的编辑基于局部背景修复与覆盖，底层原图或隐藏信息仍可能存在，请勿用于敏感内容的隐私涂黑。'),
 ]
 
 class HelpDialog(QDialog):

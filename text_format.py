@@ -202,30 +202,47 @@ class Formats:
         if not self.active or not self.side.isVisible():return
         # Use the actual rendered page so reflow, glyphs and inpainting match export.
         frame=frame or self.active.cell or self.active.box
-        page=self.page.rect;pic=self.previewPic
+        page=self.page.rect;pic=self.previewPic;orig=self.base
         z=pic.width()/page.width
         clip=(frame+(-4,-3,4,3))&page
-        crop=pic.copy(round(clip.x0*z),round(clip.y0*z),max(1,round(clip.width*z)),max(1,round(clip.height*z)))
-        width=244;ht=70 if self.height()>765 else 40
+        rx,ry,rw,rh=round(clip.x0*z),round(clip.y0*z),max(1,round(clip.width*z)),max(1,round(clip.height*z))
+        crop=pic.copy(rx,ry,rw,rh)
+        before_crop=orig.copy(rx,ry,rw,rh) if orig is not None else crop
+        changed=not self.unchanged()
+        tuning_open=bool(getattr(self,'blurBtn',None) and self.blurBtn.isChecked())
+        ht=46 if tuning_open else (70 if self.height()>765 else 44)
         self.sample.setFixedHeight(ht+6)
-        scale=self.devicePixelRatioF()
-        thumb=crop.scaled(round(width*scale),round(ht*scale),Qt.KeepAspectRatio,Qt.SmoothTransformation)
-        thumb.setDevicePixelRatio(scale)
-        self.sample.setPixmap(thumb)
         self.liveCrop=crop
+        self.beforeCrop=before_crop
+        if hasattr(self.sample,'setPair'):
+            self.sample.setPair(before_crop,crop,changed=changed)
+        else:
+            width=244;scale=self.devicePixelRatioF()
+            thumb=crop.scaled(round(width*scale),round(ht*scale),Qt.KeepAspectRatio,Qt.SmoothTransformation)
+            thumb.setDevicePixelRatio(scale)
+            self.sample.setPixmap(thumb)
         if self.largeSample.isVisible():self.expandSample()
-        self.sample.setVisible(self.height()>=810 and self.inline.isVisible() and not self.blurBtn.isChecked())
+        self.sample.setVisible((self.height()>=760 or tuning_open) and (self.inline.isVisible() or tuning_open))
 
     def expandSample(self):
         if not self.active or not self.sample.isVisible():return
         dpr=self.devicePixelRatioF()
         width=min(self.scroll.width()-30,810)
         height=min(340,self.scroll.height()-40)
-        thumb=self.liveCrop.scaled(round(width*dpr),round(height*dpr),Qt.KeepAspectRatio,Qt.SmoothTransformation)
-        thumb.setDevicePixelRatio(dpr)
+        lw=max(1.0,self.liveCrop.width()/dpr);lh=max(1.0,self.liveCrop.height()/dpr)
+        sc=min(width/lw,height/lh)
+        w_box=max(140,min(width,round(lw*sc)+14))
+        h_box=max(64,min(height,round(lh*sc)+12))
         label=self.largeSample
-        label.setPixmap(thumb)
-        label.resize(round(thumb.width()/dpr)+12,round(thumb.height()/dpr)+12)
+        if hasattr(label,'setPair'):
+            label.setPair(getattr(self,'beforeCrop',self.liveCrop),self.liveCrop,
+                          changed=not self.unchanged(),
+                          split=self.sample.splitRatio() if hasattr(self.sample,'splitRatio') else 0.5)
+        else:
+            thumb=self.liveCrop.scaled(round(width*dpr),round(height*dpr),Qt.KeepAspectRatio,Qt.SmoothTransformation)
+            thumb.setDevicePixelRatio(dpr)
+            label.setPixmap(thumb)
+        label.resize(w_box,h_box)
         pos=self.sample.mapTo(self,self.sample.rect().center())
         label.move(self.side.mapTo(self,self.side.rect().topLeft()).x()-label.width()-8,
                    min(self.height()-label.height()-48,max(12,pos.y()-label.height()//2)))

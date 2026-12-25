@@ -1,5 +1,4 @@
 """Font copies private to PaperEdit. No Windows font installation."""
-from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -11,27 +10,64 @@ FORMATS={'.ttf','.otf','.ttc','.otc'}
 BUNDLE=Path(__file__).resolve().parent/'bundled_fonts'
 
 
-@dataclass(frozen=True)
 class Face:
-    path:Path
-    qt_id:int
-    family:str
-    aliases:tuple
-    coverage:frozenset
-    chinese:bool
-    bold:bool
-    italic:bool
-    digest:str
-    license:Path|None=None
+    """Private font entry with lazy Unicode cmap & Qt registration for fast startup."""
+    __slots__=('path','_qt_id','_family','aliases','_coverage','chinese','bold','italic','digest','license')
+
+    def __init__(self,path,qt_id,family,aliases,coverage,chinese,bold,italic,digest,license=None):
+        self.path=path
+        self._qt_id=qt_id
+        self._family=family
+        self.aliases=aliases
+        self._coverage=coverage
+        self.chinese=chinese
+        self.bold=bold
+        self.italic=italic
+        self.digest=digest
+        self.license=license
 
     @property
     def builtin(self):
         return self.license is not None
 
+    @property
+    def qt_id(self):
+        self.ensure_qt()
+        return self._qt_id
+
+    @property
+    def family(self):
+        return self._family
+
+    def ensure_qt(self):
+        if self._qt_id is not None:
+            return self._qt_id
+        qid=QFontDatabase.addApplicationFont(str(self.path))
+        if qid>=0:
+            fams=QFontDatabase.applicationFontFamilies(qid)
+            if fams:self._family=fams[0]
+        self._qt_id=qid
+        return qid
+
+    @property
+    def coverage(self):
+        if self._coverage is None:
+            from fontTools.ttLib import TTFont
+            with TTFont(str(self.path),lazy=True) as tt:
+                self._coverage=frozenset(k for k,v in (tt.getBestCmap() or {}).items() if v!='.notdef')
+        return self._coverage
+
 
 entries={}
 _folder=None
 warnings=[]
+
+
+def ensure_qt_all():
+    """Register any deferred bundled fonts into Qt (called asynchronously after first paint or before dropdown)."""
+    for f in list(entries.values()):
+        try:f.ensure_qt()
+        except Exception:pass
 
 
 def is_cjk(name):
@@ -81,6 +117,23 @@ def _describe(data):
     return title,tuple(n for n in aliases if n),chars,chinese,bool(flags&1),bool(flags&2)
 
 
+def _activate_fast(path,record):
+    from engine import FONTS
+    notice=BUNDLE/record['license']
+    if not path.is_file() or not notice.is_file():
+        raise ValueError('缺少内置字体或授权说明')
+    if path.stat().st_size!=int(record['size']):
+        raise ValueError('内置字体大小不匹配')
+    name=record['name']
+    if name in FONTS:
+        name=f'{name} (本地)'
+    entries[name]=Face(path,None,record['family'],tuple(record['aliases']),None,
+                       bool(record['chinese']),bool(record['bold']),bool(record['italic']),
+                       record['sha256'],notice)
+    FONTS[name]=str(path)
+    return name
+
+
 def _activate(path,data,digest,record=None):
     from engine import FONTS
     title,aliases,chars,chinese,bold,italic=_describe(data)
@@ -109,7 +162,8 @@ def _forget(name):
     import engine,scan_match,scan_small
     f=entries.pop(name)
     engine.FONTS.pop(name,None)
-    QFontDatabase.removeApplicationFont(f.qt_id)
+    if f._qt_id is not None and f._qt_id>=0:
+        QFontDatabase.removeApplicationFont(f._qt_id)
     for cached in (engine.font,engine.specimen_font,scan_match._face,scan_match._mask,scan_small._glyph):
         cached.cache_clear()
 
@@ -137,6 +191,10 @@ def load(root):
     for record in records:
         try:
             path=BUNDLE/record['file']
+            if all(k in record for k in ('size','family','aliases','chinese','bold','italic')):
+                _activate_fast(path,record)
+                bundled.add(record['sha256'])
+                continue
             data=path.read_bytes()
             digest=sha256(data).hexdigest()
             if digest!=record['sha256']:raise ValueError('内置字体校验失败')

@@ -1,7 +1,8 @@
 import sys,os,traceback
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
-VERSION='0.9.30'
+VERSION='1.0.0'
+VISIBLE_MODES=(0,2,3,4,5,6,7,8)
 os.chdir(ROOT)
 (ROOT/'tmp').mkdir(exist_ok=True)
 os.environ['TMP']=os.environ['TEMP']=str(ROOT/'tmp')
@@ -12,7 +13,7 @@ from engine import *
 import restore,ink_session,glyph_finder,local_fonts
 import paragraphs as reading
 import paper_text,region_edit,scan_preview,scan_match,scan_paragraph
-import grid_edit,gestures,text_format,document_ui,recovery,stamps,ui_polish
+import grid_edit,gestures,text_format,document_ui,recovery,stamps,ui_polish,annotations
 
 from desk import STYLE,Frame,Drag,Light,decorate
 from PySide6.QtCore import QEvent,QPoint,QSignalBlocker
@@ -110,8 +111,11 @@ class GlyphTextEdit(QPlainTextEdit):
             self._glyphPixCache={key:cached}
         return cached
     def keyPressEvent(self,e):
-        # Forward canvas/tool hotkeys to Editor instead of letting QListWidget swallow digits/Space as type-ahead search.
-        if e.key()==Qt.Key_Space or (e.modifiers()==Qt.NoModifier and Qt.Key_1<=e.key()<=Qt.Key_8) or e.matches(QKeySequence.Undo) or e.matches(QKeySequence.Redo) or e.key() in (Qt.Key_PageUp,Qt.Key_PageDown):
+        # Forward canvas/tool/paste hotkeys to Editor instead of letting QListWidget swallow digits/Space as type-ahead search.
+        if (e.key()==Qt.Key_Space or ((e.modifiers()&~(Qt.KeypadModifier|Qt.GroupSwitchModifier))==Qt.NoModifier and Qt.Key_1<=e.key()<=Qt.Key_8)
+                or e.matches(QKeySequence.Undo) or e.matches(QKeySequence.Redo)
+                or e.matches(QKeySequence.Paste) or (e.key()==Qt.Key_V and bool(e.modifiers()&Qt.ControlModifier))
+                or e.key() in (Qt.Key_PageUp,Qt.Key_PageDown)):
             self.host.keyPressEvent(e);return
         super().keyPressEvent(e)
     def paintEvent(self,e):
@@ -158,7 +162,7 @@ class SheetInput(paper_text.PaperInput,GlyphTextEdit):
 class Paper(QWidget):
     def __init__(self,host):
         super().__init__();self.host=host;self.setMouseTracking(True)
-        self.start=self.drag=self.hover=None
+        self.start=self.drag=self.dragEnd=self.hover=None
         self.dropperPos=None;self.dropperColor=None
         self.panStart=None;self.panScroll=None
         self.boxDrag=None;self.boxHover=None;self.dragPic=None
@@ -322,7 +326,19 @@ class Paper(QWidget):
             else:
                 for b in h.ocr:mark_block(b,'#237569',Qt.DashLine)
             if self.hover:mark_block(self.hover,'#078474')
-            if self.drag:mark(self.drag,'#c2412c' if h.mode==7 else '#078474',Qt.DashLine)
+            if h.mode==8 and self.start and self.dragEnd:
+                annotations.paint_preview(a,h.z,h.markupTool,self.start,self.dragEnd,h.markupColor,h.markupWidth)
+            elif self.drag:
+                if h.mode==7 and getattr(h,'redactMode','visual')!='visual':
+                    rr=qr(self.drag,h.z)
+                    is_blk=h.redactMode=='black'
+                    a.save()
+                    a.setPen(QPen(QColor('#111111' if is_blk else '#c2412c'),1.6,Qt.DashLine))
+                    a.setBrush(QColor(20,20,20,165) if is_blk else QColor(255,255,255,205))
+                    a.drawRect(rr)
+                    a.restore()
+                else:
+                    mark(self.drag,'#c2412c' if h.mode==7 else '#078474',Qt.DashLine)
         h.gesture.paint(a);h.drawDocumentTools(a)
         if getattr(h,'pickingColor',False) and self.dropperPos is not None and self.dropperColor is not None:
             px,py=self.dropperPos; col=self.dropperColor
@@ -389,9 +405,9 @@ class Paper(QWidget):
             return
         x,y=self.point(e)
         if self.start:
-            a,b=self.start;self.drag=pdf.Rect(min(a,x),min(b,y),max(a,x),max(b,y))
+            a,b=self.start;self.dragEnd=(x,y);self.drag=pdf.Rect(min(a,x),min(b,y),max(a,x),max(b,y))
         else:self.hover=h.hit(x,y)
-        self.setCursor(Qt.CrossCursor if h.mode in (2,3,7) else Qt.IBeamCursor if self.hover and h.mode!=4 else Qt.PointingHandCursor)
+        self.setCursor(Qt.CrossCursor if h.mode in (2,3,7,8) else Qt.IBeamCursor if self.hover and h.mode!=4 else Qt.PointingHandCursor)
         self.update()
     def pictureMove(self,x,y):
         self.host.picturePoint=(x,y)
@@ -439,7 +455,7 @@ class Paper(QWidget):
         if e.button()==Qt.LeftButton and h.active:
             h.paperClick(*self.point(e));return
         if e.button()==Qt.LeftButton and not h.active and not h.busy:
-            self.start=self.point(e);self.drag=None
+            self.start=self.point(e);self.dragEnd=self.start;self.drag=None
     def mouseReleaseEvent(self,e):
         if self.panStart is not None:
             self.panStart=self.panScroll=None
@@ -458,9 +474,11 @@ class Paper(QWidget):
             return
         if self.host.gesture.release(*self.point(e)):return
         if not self.start:return
-        x,y=self.point(e);r=self.drag;start=self.start;self.start=self.drag=self.hover=None;self.update()
+        x,y=self.point(e);r=self.drag;start=self.start;self.start=self.drag=self.dragEnd=self.hover=None;self.update()
         if self.host.picture:
             self.host.placePicture(x,y,r if r and min(r.width,r.height)>6 else None);return
+        if self.host.mode==8 and not self.host.busy and not self.host.active:
+            self.host.applyMarkup(start,(x,y));return
         if self.host.mode==0 and r and max(r.width,r.height)>4 and self.host.dragText(start,(x,y)):return
         if not self.host.busy and not self.host.active:
             self.host.select(x,y,r if r and r.width>6 and r.height>5 else None)
@@ -517,8 +535,11 @@ class PageList(QListWidget):
         if origin and e.button()==Qt.LeftButton and 0<=dest<self.count() and dest!=origin[0] and self.indexAt(e.position().toPoint()).row()==dest:
             self.host.pageAction('move',origin[0],dest)
     def keyPressEvent(self,e):
-        # Forward canvas/tool hotkeys to Editor instead of letting QListWidget swallow digits/Space as type-ahead search.
-        if e.key()==Qt.Key_Space or (e.modifiers()==Qt.NoModifier and Qt.Key_1<=e.key()<=Qt.Key_8) or e.matches(QKeySequence.Undo) or e.matches(QKeySequence.Redo) or e.key() in (Qt.Key_PageUp,Qt.Key_PageDown):
+        # Forward canvas/tool/paste hotkeys to Editor instead of letting QListWidget swallow digits/Space as type-ahead search.
+        if (e.key()==Qt.Key_Space or ((e.modifiers()&~(Qt.KeypadModifier|Qt.GroupSwitchModifier))==Qt.NoModifier and Qt.Key_1<=e.key()<=Qt.Key_8)
+                or e.matches(QKeySequence.Undo) or e.matches(QKeySequence.Redo)
+                or e.matches(QKeySequence.Paste) or (e.key()==Qt.Key_V and bool(e.modifiers()&Qt.ControlModifier))
+                or e.key() in (Qt.Key_PageUp,Qt.Key_PageDown)):
             self.host.keyPressEvent(e);return
         super().keyPressEvent(e)
     def paintEvent(self,e):
@@ -537,6 +558,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.setAcceptDrops(True);self.mode=0;self.z=1.25;self.active=None;self.ocr=[];self.busy=False
         self.gesture=gestures.Gestures(self);self.scanGroups=[];self.autoParagraph=True;self.cellRects=None;self.nextAction=None;self.job=None;self.request=0;self.patches={};self.pending='';self.report={}
         self.journal=None;self.pickingColor=False;self.spacePan=False;self.shimmerPhase=0;self._eraseMode=False
+        self.redactMode='visual';self.markupTool='highlight';self.markupColor=0xf7d83b;self.markupWidth=2.0;self._customMarkupColor=False
         self.editBackdrop=None;self.activeQtFont=None;self.ocrTarget=None;self._boxResized=False;self._freeRight=0.;self._origBox=None
         self.pageCache=ui_polish.PageCache(8)
         self.retiredReaders=set()
@@ -567,12 +589,24 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         rail.addWidget(identity)
         rail.addWidget(label('  编辑工具'))
         rail.addSpacing(4);self.modes=[]
-        for i,(t,key,tip) in enumerate([('改文字','text','点击文字直接输入  ·  快捷键 1'),('改文字','paragraph','合并相邻的同格式文字行  ·  快捷键 2'),
-                ('框选改字','box','拖框识别图中文字、手写体或倾斜字  ·  快捷键 3'),('加文字','add','拖出一个文本框  ·  快捷键 4'),('换图','image','点击原图或拖框替换  ·  快捷键 5'),('改表格','grid','拖动内部分隔线调整行高或列宽  ·  快捷键 6'),('移动对象','move','拖动文字块和图片，拖动图片四角等比缩放  ·  快捷键 7'),('擦除区域','eraser','拖框无痕擦除水印、污点、日期或文字  ·  快捷键 8')]):
+        mode_defs=[
+            ('改文字','text','点击文字直接输入  ·  快捷键 1',1),
+            ('改文字','paragraph','合并相邻的同格式文字行',None),
+            ('框选改字','box','拖框识别图中文字、手写体或倾斜字  ·  快捷键 2',2),
+            ('加文字','add','拖出一个文本框  ·  快捷键 3',3),
+            ('换图','image','点击原图或拖框替换  ·  快捷键 4',4),
+            ('改表格','grid','拖动内部分隔线调整行高或列宽  ·  快捷键 5',5),
+            ('移动对象','move','拖动文字块和图片，拖动图片四角等比缩放  ·  快捷键 6',6),
+            ('擦除 / 脱敏','eraser','AI 无痕擦除水印，或物理安全涂黑脱敏  ·  快捷键 7',7),
+            ('标注 / 打勾','annotate','荧光高亮、矩形框注、箭头与表单打勾 ✓  ·  快捷键 8',8),
+        ]
+        for i,(t,key,tip,badge) in enumerate(mode_defs):
             b=decorate(btn('  '+t,lambda j=i:self.changeMode(j),'mode',tip),key,'#e0e9e1')
-            b.setCheckable(True);self.modes.append(b)
-            if i==1:b.setParent(self);b.hide()  # Keep shortcut 2 for drag-only paragraph selection.
-            else:rail.addWidget(b)
+            b.setCheckable(True);b.setFocusPolicy(Qt.NoFocus);self.modes.append(b)
+            if i==1:b.setParent(self);b.hide()  # Legacy hidden mode kept for internal/test compatibility.
+            else:
+                ui_polish.attach_key_badge(b,badge)
+                rail.addWidget(b)
         self.scan=decorate(btn('  识别本页',self.scanHere,'mode','本地 OCR 识别扫描件和照片'),'ocr','#e0e9e1')
         rail.addWidget(self.scan);rail.addSpacing(12)
         self.pageTotal=label('','subtitle');rail.addLayout(row(label('  页面'),None,self.pageTotal));rail.addSpacing(3)
@@ -680,10 +714,64 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.idleTitle=label('改文字','title');idle.addWidget(self.idleTitle)
         self.idleDoc=label('','info');self.idleDoc.setWordWrap(True);idle.addWidget(self.idleDoc)
         self.idleGuide=label('','muted');self.idleGuide.setWordWrap(True);idle.addWidget(self.idleGuide)
+        # Contextual card for Mode 7: AI Erase vs Physical Secure Redaction
+        self.redactCard=QFrame()
+        self.redactCard.setStyleSheet('QFrame{background:#f1f4ef;border:1px solid #d5ddd2;border-radius:8px}')
+        rc_lay=QVBoxLayout(self.redactCard);rc_lay.setContentsMargins(10,10,10,10);rc_lay.setSpacing(6)
+        rc_head=label('擦除 / 脱敏方式','info');rc_head.setStyleSheet('font-weight:600;color:#233329;border:none;background:transparent')
+        rc_lay.addWidget(rc_head)
+        self.redactButtons={}
+        redact_style=('QPushButton#border{text-align:left;padding:6px 9px;font-size:12.5px;border-radius:6px}'
+                      'QPushButton#border:checked{background:#d9eee0;color:#14562e;border-color:#5fa173;font-weight:600}')
+        for rkey,rtitle,rtip in [
+            ('visual','AI 无痕擦除（保留底纹）','使用本地 LaMa 纹理修复抹除水印、日期或污点'),
+            ('black','安全涂黑脱敏（物理销毁）','彻底删除选区底层 PDF 文字流与位图像素并涂黑，不可复制恢复'),
+            ('white','安全涂白脱敏（物理销毁）','彻底删除选区底层 PDF 文字流与位图像素并涂白，适合浅色表单'),
+        ]:
+            rb=btn(rtitle,lambda k=rkey:self.setRedactMode(k),'border',rtip)
+            rb.setCheckable(True);rb.setChecked(rkey=='visual');rb.setFocusPolicy(Qt.NoFocus);rb.setStyleSheet(redact_style)
+            self.redactButtons[rkey]=rb;rc_lay.addWidget(rb)
+        self.redactNote=label('','muted');self.redactNote.setWordWrap(True)
+        self.redactNote.setStyleSheet('font-size:11.5px;color:#4f5f53;border:none;background:transparent')
+        rc_lay.addWidget(self.redactNote)
+        self.redactCard.hide();idle.addWidget(self.redactCard)
+        # Contextual card for Mode 8: Vector Annotations & Form Checkmarks
+        self.markupCard=QFrame()
+        self.markupCard.setStyleSheet('QFrame{background:#f1f4ef;border:1px solid #d5ddd2;border-radius:8px}')
+        mc_lay=QVBoxLayout(self.markupCard);mc_lay.setContentsMargins(10,10,10,10);mc_lay.setSpacing(8)
+        mc_head=label('标注与表单打勾','info');mc_head.setStyleSheet('font-weight:600;color:#233329;border:none;background:transparent')
+        mc_lay.addWidget(mc_head)
+        mc_grid=QGridLayout();mc_grid.setSpacing(5);mc_grid.setContentsMargins(0,0,0,0)
+        self.markupButtons={}
+        mk_style=('QPushButton#border{padding:6px 4px;font-size:12.5px;border-radius:6px}'
+                  'QPushButton#border:checked{background:#d9eee0;color:#14562e;border-color:#5fa173;font-weight:600}')
+        for idx,(mkey,mtitle,mtip) in enumerate(annotations.MARKUP_TOOLS):
+            mb=btn(mtitle,lambda k=mkey:self.setMarkupTool(k),'border',mtip)
+            mb.setCheckable(True);mb.setChecked(mkey==self.markupTool);mb.setFocusPolicy(Qt.NoFocus);mb.setStyleSheet(mk_style)
+            self.markupButtons[mkey]=mb
+            mc_grid.addWidget(mb,idx//2,idx%2)
+        mc_lay.addLayout(mc_grid)
+        sw_row=row(space=5)
+        self.markupSwatches={}
+        for cname,chex in annotations.MARKUP_COLORS:
+            sw=btn('',lambda c=chex:self.setMarkupColor(c,True),'border',cname)
+            sw.setFixedSize(26,26);sw.setFocusPolicy(Qt.NoFocus)
+            self.markupSwatches[chex]=sw;sw_row.addWidget(sw)
+        self.markupCustomCol=btn('自选',self.pickMarkupColor,'border','自定义标注颜色')
+        self.markupCustomCol.setStyleSheet('padding:3px 6px;font-size:12px')
+        sw_row.addStretch(1);sw_row.addWidget(self.markupCustomCol)
+        mc_lay.addLayout(sw_row)
+        w_lbl=label('线条粗细','muted');w_lbl.setStyleSheet('font-size:12px;color:#4f5f53;border:none;background:transparent')
+        self.markupWidthSpin=QDoubleSpinBox();self.markupWidthSpin.setRange(1.0,6.0);self.markupWidthSpin.setSingleStep(0.5);self.markupWidthSpin.setDecimals(1);self.markupWidthSpin.setSuffix(' pt');self.markupWidthSpin.setValue(self.markupWidth);self.markupWidthSpin.setFixedWidth(84)
+        self.markupWidthSpin.valueChanged.connect(lambda v:setattr(self,'markupWidth',float(v)))
+        mc_lay.addLayout(row(w_lbl,None,self.markupWidthSpin))
+        self.markupCard.hide();idle.addWidget(self.markupCard)
         idle_rule=QFrame();idle_rule.setStyleSheet('background:#dde2da');idle_rule.setFixedHeight(1);idle.addWidget(idle_rule)
         idle.addWidget(label('快捷操作','muted'))
         self.openImageBtn=decorate(btn(' 打开图片改字',lambda:self.finishThen(lambda:self.choose(True)),'border','打开照片或截图，识别并修改文字'),'folder')
         idle.addWidget(self.openImageBtn)
+        self.pasteImageBtn=decorate(btn(' 粘贴截图改字  Ctrl+V',lambda:self.finishThen(lambda:self.pasteClipboardImage(False)),'border','直接粘贴剪贴板截图进入改字；Ctrl+Shift+V 可作为插图贴入当前页'),'paste')
+        idle.addWidget(self.pasteImageBtn)
         idle.addWidget(decorate(btn(' 识别本页图中文字',self.scanHere,'border','本地 OCR 识别当前页的图片与扫描件'),'ocr'))
         self.libraryBtn=decorate(btn(' 本地字体库',self.fontLibrary,'border','导入字体，仅在纸上使用'),'text')
         idle.addWidget(self.libraryBtn)
@@ -739,14 +827,14 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.alignment.setStyleSheet('font-size:13px;padding:5px 2px')
         s.addLayout(row(self.typing,self.proof,self.alignment))
         s.addWidget(self.box,1)
-        self.sample=QLabel();self.sample.setAlignment(Qt.AlignCenter)
-        self.sample.setCursor(Qt.PointingHandCursor)
-        self.sample.setAccessibleName('实时排版预览，悬停放大，点击查看整页')
-        self.largeSample=QLabel(self);self.largeSample.hide();self.largeSample.setAlignment(Qt.AlignCenter)
-        self.largeSample.setStyleSheet('background:white;border:1px solid #75a583;border-radius:6px')
+        self.sample=ui_polish.SplitPreview(interactive=True)
+        self.sample.setAccessibleName('原稿与改后对比预览，左右移动分割线对比，点击查看整页')
+        self.sample.setToolTip('左右滑动分割线对比「原稿 | 改后」，点击切到整页校对')
+        self.sample.clicked.connect(self.proofreading)
+        self.largeSample=ui_polish.SplitPreview(self,interactive=False)
+        self.largeSample.hide()
         self.largeSample.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.sample.installEventFilter(self)
-        self.sample.setStyleSheet('background:white;border:1px solid #d8ded5;border-radius:5px')
         s.addWidget(self.sample);self.sample.hide()
         self.box.installEventFilter(self)
         self.family=combo([]);ui_polish.style_font_combo(self.family,FONTS,font)
@@ -827,7 +915,10 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         for key,fn in [('Ctrl+PgDown',lambda:self.turn(1)),('Ctrl+PgUp',lambda:self.turn(-1)),('Ctrl+B',lambda:self.applyStyle('bold')),('Ctrl+I',lambda:self.applyStyle('italic')),('Ctrl+U',lambda:self.applyStyle('underline')),('Ctrl+Shift+X',lambda:self.applyStyle('strike')),('Ctrl+O',self.openAnother),('Ctrl+S',self.saveAs),('Ctrl+Return',self.apply),('Esc',self.escapeAction),('Ctrl+F',lambda:self.findOpen(False)),('Ctrl+H',lambda:self.findOpen(True)),('F3',lambda:self.findStep(1)),('Shift+F3',lambda:self.findStep(-1)),
                        ('Ctrl+=',lambda:self.scale(1.25)),('Ctrl+-',lambda:self.scale(.8)),('F1',self.help),('Ctrl+/',self.help)]:
             a=QShortcut(QKeySequence(key),self);a.activated.connect(fn)
+        self._syncMarkupSwatches()
+        self.setRedactMode('visual')
         self.setMode(0)
+        QApplication.instance().installEventFilter(self)
     def dataDir(self):
         return Path(sys.executable).resolve().parents[2] if getattr(sys,'frozen',False) else ROOT
     def fontLibrary(self,paths=()):
@@ -946,8 +1037,126 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         vh=max(100,self.scroll.viewport().height()-62)
         target=min(vw/self.page.rect.width,vh/self.page.rect.height)
         self.scale(target/self.z)
+    def setRedactMode(self,mode):
+        self.redactMode=mode if mode in ('visual','black','white') else 'visual'
+        for k,b in getattr(self,'redactButtons',{}).items():
+            b.setChecked(k==self.redactMode)
+        if hasattr(self,'redactNote'):
+            notes={
+                'visual':'AI 无痕擦除：保留纸面底纹与背景图像，适合抹除水印、日期或污点。',
+                'black':'安全涂黑脱敏：物理销毁选区内的 PDF 文字流与底层位图像素，另存后无法反选复制或恢复。',
+                'white':'安全涂白脱敏：物理销毁选区内的 PDF 文字流与底层位图像素并以纯白覆盖，不可复制恢复。',
+            }
+            self.redactNote.setText(notes[self.redactMode])
+        if self.mode==7:
+            self.status.setText('在纸面上拖框选定区域：AI 无痕修复背景纹理。' if self.redactMode=='visual' else '在纸面上拖框脱敏：物理销毁底层文字与位图像素，松手即生效，Ctrl+Z 可撤销。')
+    def _syncMarkupSwatches(self):
+        for chex,sw in getattr(self,'markupSwatches',{}).items():
+            sel=(chex==self.markupColor)
+            border='2.5px solid #165a33' if sel else '1px solid #b8c2b7'
+            sw.setStyleSheet(f'QPushButton#border{{background:#{chex:06x};border:{border};border-radius:13px;padding:0}}')
+        if hasattr(self,'markupCustomCol'):
+            self.markupCustomCol.setStyleSheet(f'padding:3px 6px;font-size:12px;border-bottom:3px solid #{self.markupColor:06x}')
+    def setMarkupTool(self,tool):
+        self.markupTool=tool
+        for k,b in getattr(self,'markupButtons',{}).items():
+            b.setChecked(k==tool)
+        if not getattr(self,'_customMarkupColor',False):
+            defaults={'highlight':0xf7d83b,'check':0x266b3b,'rect':0xd93829,'arrow':0xd93829,'cross':0xd93829,'circle':0xd93829}
+            self.markupColor=defaults.get(tool,0xd93829)
+            self._syncMarkupSwatches()
+        if self.mode==8:
+            tip=next((desc for k,_,desc in annotations.MARKUP_TOOLS if k==tool),'在纸面上拖动或单击添加标注。')
+            self.status.setText(tip+' · Ctrl+Z 可撤销。')
+    def setMarkupColor(self,col,user=True):
+        self.markupColor=int(col)&0xffffff
+        if user:self._customMarkupColor=True
+        self._syncMarkupSwatches()
+    def pickMarkupColor(self):
+        c=QColorDialog.getColor(QColor(f'#{self.markupColor:06x}'),self,'选择标注颜色')
+        if c.isValid():
+            self.setMarkupColor(c.rgb()&0xffffff,user=True)
+    def applyMarkup(self,start,end):
+        if self.busy or self.active or not self.doc:return
+        try:
+            raw=annotations.apply_annotation(self.raw,self.index,self.markupTool,start,end,self.markupColor,self.markupWidth)
+            self.commit(raw)
+            title=next((t for k,t,_ in annotations.MARKUP_TOOLS if k==self.markupTool),'标注')
+            self.status.setText(f'已添加{title}。Ctrl+Z 可撤销。')
+            self.toastMsg(f'已添加{title} · Ctrl+Z 可撤销',1600)
+        except ValueError as e:
+            self.status.setText(str(e))
+        except Exception as e:
+            self.warn(e)
+    def redactBox(self,r):
+        if self.busy or self.active or not r or r.width<4 or r.height<4:return
+        fill=(0.08,0.08,0.08) if self.redactMode=='black' else (1.0,1.0,1.0)
+        try:
+            raw,before_n,after_n=annotations.apply_secure_redaction(self.raw,self.index,r,fill_color=fill)
+            self.commit(raw)
+            tag='涂黑' if self.redactMode=='black' else '涂白'
+            detail=f'已移除 {before_n} 字并清除底层像素' if before_n else '已物理清除选区底层像素与内容'
+            self.status.setText(f'已完成安全{tag}脱敏（{detail}）。Ctrl+Z 可撤销。')
+            self.toastMsg(f'安全{tag}脱敏完成 · 底层内容已彻底销毁',2400)
+        except Exception as e:
+            self.warn(e)
+    def pasteClipboardImage(self,as_picture=False):
+        if self.busy or self.active:return
+        import uuid
+        cb=QApplication.clipboard()
+        img=cb.image()
+        src_path=None
+        if img is not None and not img.isNull():
+            out=ROOT/'tmp'/f'clip_{uuid.uuid4().hex[:8]}.png'
+            if img.save(str(out),'PNG'):src_path=str(out)
+        if not src_path:
+            md=cb.mimeData()
+            if md and md.hasUrls():
+                for u in md.urls():
+                    if u.isLocalFile():
+                        p=Path(u.toLocalFile())
+                        if p.is_file() and p.suffix.lower() in ('.png','.jpg','.jpeg','.bmp','.webp','.tif','.tiff'):
+                            src_path=str(p);break
+        if not src_path:
+            self.toastMsg('剪贴板里没有截图或图片，请先截图或复制图片',2200)
+            self.status.setText('剪贴板中未检测到图片。截图后按 Ctrl+V 可直接改字。')
+            return
+        if as_picture and self.doc:
+            self.armPicture(src_path)
+            self.toastMsg('剪贴板图片已就绪，点击或拖框贴到当前页',2000)
+            return
+        fresh_demo=bool(self.doc and self.src.name=='练习册.pdf' and self.raw is self.saved and not self.back)
+        if not self.doc or fresh_demo:
+            self.start(src_path)
+            self.toastMsg('已载入剪贴板截图，点文字或拖框直接改字',2400)
+            return
+        dlg=QDialog(self)
+        dlg.setWindowTitle('粘贴剪贴板截图')
+        dlg.setMinimumWidth(410)
+        lay=QVBoxLayout(dlg);lay.setContentsMargins(20,18,20,16);lay.setSpacing(16)
+        msg=QLabel('检测到剪贴板中有图片，要如何处理？')
+        msg.setStyleSheet('font-size:14px;color:#19231c')
+        lay.addWidget(msg)
+        choice=[None]
+        def pick(val):
+            choice[0]=val;dlg.accept()
+        b_doc=btn('新建图片改字',lambda:pick('doc'),'primary')
+        b_ins=btn('作为插图贴到当前页',lambda:pick('ins'),'border')
+        b_can=btn('取消',dlg.reject,'border')
+        b_doc.setDefault(True)
+        lay.addLayout(row(None,b_doc,b_ins,b_can,space=8))
+        dlg.exec()
+        dlg.deleteLater()
+        if choice[0]=='doc':
+            self.start(src_path)
+            self.toastMsg('已载入剪贴板截图，点文字或拖框直接改字',2400)
+        elif choice[0]=='ins':
+            self.armPicture(src_path)
+            self.toastMsg('剪贴板图片已就绪，点击或拖框贴到当前页',2000)
     def eraseBox(self,r):
         if self.busy or self.active or not r or r.width<4 or r.height<4:return
+        if getattr(self,'redactMode','visual')!='visual':
+            self.redactBox(r);return
         b=Block(r,'',min(16,r.height*.8),kind='ocr',score=0)
         self._eraseMode=True
         self.begin(b)
@@ -980,9 +1189,12 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
                 self.spacePan=True;self.paper.setCursor(Qt.OpenHandCursor);return
             if e.key()==Qt.Key_Backslash and self.active:
                 self.showOriginal(True);return
-            if not self.active and not self.busy and e.modifiers()==Qt.NoModifier and Qt.Key_1<=e.key()<=Qt.Key_8:
+            no_mod=(e.modifiers()&~(Qt.KeypadModifier|Qt.GroupSwitchModifier))==Qt.NoModifier
+            if not self.active and not self.busy and no_mod and Qt.Key_1<=e.key()<=Qt.Key_8:
                 idx=e.key()-Qt.Key_1
-                if idx<len(self.modes):self.changeMode(idx);return
+                if idx<len(VISIBLE_MODES):self.changeMode(VISIBLE_MODES[idx]);return
+            if not self.active and not self.busy and e.key()==Qt.Key_V and bool(e.modifiers()&Qt.ControlModifier):
+                self.pasteClipboardImage(bool(e.modifiers()&Qt.ShiftModifier));return
         if self.active and not typing and (e.matches(QKeySequence.Undo) or e.matches(QKeySequence.Redo)):
             self.undoEdit(-1 if e.matches(QKeySequence.Undo) else 1);return
         if not self.active:
@@ -1021,6 +1233,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.closeAfterJob=True;e.ignore();return
         if not self.allowed():e.ignore()
         else:
+            if QApplication.instance():QApplication.instance().removeEventFilter(self)
             self.glyphFinder.reset()
             self.shimmerTimer.stop();self.prefetchTimer.stop()
             if hasattr(self,'toast'):self.toast.stop()
@@ -1071,6 +1284,8 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             if Path(path).resolve().parent!=ROOT.resolve():
                 stamps.record_recent(self.dataDir(),path)
             self.setMode(0);self.reset(raw,0)
+            if self.imageSize and self.paper.width()>max(200,self.scroll.viewport().width()-62):
+                self.fit()
             if self.journal:self.journal.clean()
             self.status.setText('点击图片上的文字，或拖框识别。Ctrl+S 按原尺寸另存图片。' if self.imageSize else '点文字直接修改，或拖入 PDF / 照片。Space 拖动画布 · 1–8 切工具 · F1 看快捷键。')
         except Exception as e:self.warn('打开失败，请检查文件。\n'+str(e))
@@ -1209,19 +1424,22 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             QTimer.singleShot(0,self.reveal)
     def updateIdlePanel(self):
         if not hasattr(self,'idleTitle'):return
-        names=['改文字','改文字','框选改字','加文字','换图','改表格','移动对象','擦除区域']
+        names=['改文字','改文字','框选改字','加文字','换图','改表格','移动对象','擦除 / 脱敏','标注 / 打勾']
         guides=[
-            '点文字直接编辑，从空白处拖框选多段；上方可切换自动分段与单行编辑。\n\n拖动虚线框上 8 个白色方块可调大小，拖左侧绿色手柄可微调位置。\n\nShift+Enter 强制换行；误触图片识别时按 Esc 取消。',
+            '点文字直接编辑，从空白处拖框选多段；上方可切换自动分段与单行编辑。\n\n拖动虚线框上 8 个白色方块可调大小，拖左侧绿色手柄可微调位置。\n\nShift+Enter 强制换行；Ctrl+V 可直接粘贴截图改字。',
             '拖框选择多个段落，保留各段的位置和样式。按 1 恢复常规选字。',
             '在图片、扫描件、手写体或倾斜文字上按住左键拖出选区，本地 OCR 识别后即可替换。',
             '在纸面任意位置拖出一个文本框，直接输入新文字。',
             '点击已有图片直接替换，或在任意区域拖框覆盖新图片。',
             '单击单元格直接改字，Tab 切换下一格；拖动内部分隔线可调整行高和列宽。',
             '拖动文字块或独立图片调整位置，拖动图片四角等比缩放。',
-            '拖框选中水印、日期、污点或文字，使用本地 AI 纹理修复无痕擦除。',
+            '拖框选中水印、敏感字或隐私信息：可在下方切换「AI 无痕擦除」或「物理涂黑/涂白脱敏」。',
+            '选择下方荧光高亮、矩形框注、箭头或表单打勾 ✓ / 叉号 ✗ / 圆圈 ○，在纸面拖动或单击即可添加矢量标注。',
         ]
         idx=min(self.mode,len(names)-1)
         self.idleTitle.setText(names[idx])
+        if hasattr(self,'redactCard'):self.redactCard.setVisible(self.mode==7)
+        if hasattr(self,'markupCard'):self.markupCard.setVisible(self.mode==8)
         if self.doc and hasattr(self,'page'):
             r=self.page.rect
             ocr_part=f' · {len(self.ocr)} 处图中文字' if self.ocr else ''
@@ -1391,8 +1609,9 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         v=8 if compact else 18
         self.editPanel.layout().setContentsMargins(18,v,18,v)
         self.editPanel.layout().setSpacing(5 if compact else 11)
-        if self.height()<810 or self.blurBtn.isChecked():self.sample.hide()
-        elif self.active and self.inline.isVisible() and hasattr(self,'liveCrop') and not self.layoutBlocked:
+        tuning_open=self.blurBtn.isChecked()
+        if self.height()<760 and not tuning_open:self.sample.hide()
+        elif self.active and (self.inline.isVisible() or tuning_open) and hasattr(self,'liveCrop') and not self.layoutBlocked:
             self.sample.show()
     def fitTools(self):
         compact=self.width()<1220
@@ -1416,13 +1635,23 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.stopColorPick()
         self.picture=None;self.picturePixmap=None;self.paper.unsetCursor();self.gesture.clear();self.mode=i;self.updateTools()
         for j,b in enumerate(self.modes):b.setChecked(i==j or (i==1 and j==0))
-        self.status.setText(['单击一行文字修改。点击图片中的字可自动识别。','单击段落编辑，或拖框选择连续的多行文字。','拖框圈住图片里的字、手写体或倾斜字，四周留少量空白。','在页面上拖出新文字的位置。','点击原图或拖框换图。新图将居中裁切并覆盖选区。','单击单元格修改。','拖动文字块或独立图片，拖图片四角等比缩放。Esc 取消。','在纸面上拖框选定水印、污点、日期或文字，自动无痕擦除。'][i])
+        self.status.setText([
+            '单击一行文字修改。点击图片中的字可自动识别。',
+            '单击段落编辑，或拖框选择连续的多行文字。',
+            '拖框圈住图片里的字、手写体或倾斜字，四周留少量空白。',
+            '在页面上拖出新文字的位置。',
+            '点击原图或拖框换图。新图将居中裁切并覆盖选区。',
+            '单击单元格修改。',
+            '拖动文字块或独立图片，拖图片四角等比缩放。Esc 取消。',
+            '在纸面上拖框选定区域：AI 无痕修复纹理，或在右侧切换物理安全脱敏。' if self.redactMode=='visual' else '在纸面上拖框脱敏：物理销毁底层文字与位图像素，松手即生效，Ctrl+Z 可撤销。',
+            next((desc for k,_,desc in annotations.MARKUP_TOOLS if k==self.markupTool),'在纸面拖动或单击添加矢量标注。')+' · Ctrl+Z 可撤销。',
+        ][i])
         if i==0 and self.autoParagraph:self.status.setText('点正文编辑，拖选文字，从空白处拖框选多段。Shift+Enter 换行。')
         if i==5 and self.doc:self.showCells()
         self.paper.hover=None;self.paper.update()
     def hit(self,x,y):
         if self.mode==5:return next((Block(r) for r in self.cellRects or [] if (x,y) in r),None)
-        if self.mode in (2,3,7):return None
+        if self.mode in (2,3,7,8):return None
         data=self.images if self.mode==4 else self.textHit()
         return min((b for b in data if (x,y) in b.box+(-1,-1,1,1)),key=lambda b:b.box.get_area(),default=None)
     def textCell(self,x,y):
@@ -1687,6 +1916,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         is_italic=('Italic' in font(family).name) or (self.active.kind=='text' and family==self.active.family and ('italic' in self.active.source.lower() or 'oblique' in self.active.source.lower()))
         if family in local_fonts.entries:
             private=local_fonts.entries[family]
+            private.ensure_qt()
             base_qt=private.family.replace('"','')
             is_bold=private.bold
             is_italic=private.italic
@@ -1778,14 +2008,26 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
             self.inline.moveCursor(QTextCursor.End)
         self.paper.update()
     def eventFilter(self,obj,e):
+        if e.type()==QEvent.KeyPress and not e.isAutoRepeat() and QApplication.activeWindow() is self:
+            if not self.active and not self.busy:
+                focus=QApplication.focusWidget()
+                typing=isinstance(focus,(QPlainTextEdit,QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox))
+                if not typing:
+                    no_mod=(e.modifiers()&~(Qt.KeypadModifier|Qt.GroupSwitchModifier))==Qt.NoModifier
+                    if no_mod and Qt.Key_1<=e.key()<=Qt.Key_8:
+                        idx=e.key()-Qt.Key_1
+                        if idx<len(VISIBLE_MODES):
+                            self.changeMode(VISIBLE_MODES[idx]);return True
+                    if e.key()==Qt.Key_V and bool(e.modifiers()&Qt.ControlModifier) and not bool(e.modifiers()&Qt.AltModifier):
+                        self.pasteClipboardImage(bool(e.modifiers()&Qt.ShiftModifier));return True
         if obj is getattr(self,'scroll',None) and e.type()==QEvent.Resize:
             if hasattr(self,'toast') and self.toast.isVisible():self.toast.reposition()
             if hasattr(self,'dropOverlay') and self.dropOverlay.isVisible():self.dropOverlay.setGeometry(self.scroll.rect())
         if obj is getattr(self,'sample',None):
             if e.type()==QEvent.Enter:self.expandSample()
+            if e.type()==QEvent.MouseMove and self.largeSample.isVisible() and hasattr(self.sample,'splitRatio'):
+                self.largeSample.setSplit(self.sample.splitRatio())
             if e.type() in (QEvent.Leave,QEvent.Hide):self.largeSample.hide()
-            if e.type()==QEvent.MouseButtonPress:
-                self.proofreading();return True
         if e.type()==QEvent.FocusIn and obj in (getattr(self,'inline',None),getattr(self,'box',None)):self.lastSurface=obj
         if e.type()==QEvent.KeyPress and self.active and obj in (self.box,self.inline):
             if e.modifiers()==Qt.ControlModifier and e.key() in (Qt.Key_B,Qt.Key_I,Qt.Key_U):
@@ -1814,7 +2056,8 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         if self.paper.boxDrag is not None or getattr(self,"choosingInk",False):return
         if self.sideStack.currentWidget() is self.matchPanel:return
         if self.active and self.side.isVisible() and not self.inline.hasFocus() and not QApplication.activePopupWidget():
-            self.inline.hide();self.sample.hide()
+            self.inline.hide()
+            if not self.blurBtn.isChecked():self.sample.hide()
     def paperClick(self,x,y):
         if self.active and self.active.cell is not None:
             current=self.active.cell
@@ -2064,6 +2307,7 @@ class Editor(document_ui.Tools,text_format.Formats,Frame,QMainWindow):
         self.info.setMaximumHeight(50 if opened else 16777215)
         self.hint.setVisible(not opened)
         self.fitInspector()
+        if self.active and hasattr(self,'liveCrop'):self.showSample()
         self.ocrTuneRow.setVisible(bool(not opened and self.active and
                                       self.active.kind=='ocr' and self.active.cell is None))
 
@@ -2501,6 +2745,7 @@ def run():
         win.draftLabel.setText('恢复副本不可用');win.draftLabel.setToolTip(str(e))
     win.start(sys.argv[1] if len(sys.argv)>1 else ROOT/'练习册.pdf')
     if not win.doc:win.start(ROOT/'练习册.pdf')
+    QTimer.singleShot(350,local_fonts.ensure_qt_all)
     QTimer.singleShot(1200,prewarm_ocr)
     return app.exec()
 

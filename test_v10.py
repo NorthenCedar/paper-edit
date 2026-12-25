@@ -100,11 +100,13 @@ assert w.family.count() == len(FONTS)
 assert w.family.itemData(0, Qt.FontRole) is not None
 assert w.family.itemText(0) == '微软雅黑'
 
-# Mode 7 eraser exists and number key switches modes
-assert len(w.modes) == 8
+# Mode 7 eraser & Mode 8 annotate exist and number keys 1-8 map 1-to-1 to visible tools
+assert len(w.modes) == 9
 w.setFocus()
-QTest.keyClick(w, Qt.Key_8)
+QTest.keyClick(w, Qt.Key_7)
 assert w.mode == 7
+QTest.keyClick(w, Qt.Key_8)
+assert w.mode == 8
 QTest.keyClick(w, Qt.Key_1)
 assert w.mode == 0
 
