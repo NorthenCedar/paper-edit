@@ -111,20 +111,35 @@ def _marks(text,styles):
     return rich.normalize(text,styles)[1] or [(0,None)]*len(text)
 
 
+def _same_row_region(block):
+    lines=block.region_lines
+    if len(lines)<2:return False
+    ref=lines[0]
+    cy0=(ref.box.y0+ref.box.y1)*.5
+    return all(abs((l.box.y0+l.box.y1)*.5-cy0)<.65*max(l.size,ref.size) for l in lines[1:])
+
+
 def keeps_lines(block,text,flow,custom_box=False,alignment=None,angle=None):
     if block.kind=='ocr' and flow=='适应原框':return False
     slot_edit=scan_slots.indices(block,text) or (len(block.region_lines)==1 and scan_slots.middle(block.region_lines[0],text))
     if (len(block.region_lines)==1 and not block.source.startswith("PaperScan:") and not scan_suffix.original_cut(block,text) and not slot_edit and block.text!=text+'.' and not (
             block.kind=='ocr' and flow=='智能排版' and len(text)>len(block.text))
             and line_tail.prefix(block.text,text) is None):return False
+    n_new=text.count('\n')+1
+    n_old=len(block.region_lines)
+    short_same_row=n_new<n_old and _same_row_region(block)
     return (bool(block.region_lines) and not custom_box and not alignment
             and abs(angle or 0)<1.8 and flow!='自动续页'
-            and text.count('\n')+1==len(block.region_lines))
+            and (n_new==n_old or short_same_row))
 
 
 def changes(block,text,family,size,color,styles,blend):
+    parts=text.split('\n')
+    n_old=len(block.region_lines)
+    if len(parts)<n_old and _same_row_region(block):
+        parts=parts+['']*(n_old-len(parts))
     offset=0
-    for i,(old,new) in enumerate(zip(block.region_lines,text.split('\n'),strict=True)):
+    for i,(old,new) in enumerate(zip(block.region_lines,parts,strict=True)):
         style=_styles(styles,offset,offset+len(new))
         face=old.family if family==block.family else family
         pt=old.size if abs(size-block.size)<.051 else size
@@ -204,7 +219,8 @@ def fixed_lines(doc,index,block,text,family,size,color,flow,background,report,st
         fixed=tails;tails={}
         frame=pdf.Rect(block.box)
         members=[];offset=0
-        for i,(new,r) in enumerate(zip(text.split('\n'),bounds,strict=True)):
+        visible_parts=text.split('\n')
+        for i,(new,r) in enumerate(zip(visible_parts,bounds[:len(visible_parts)],strict=True)):
             if i in wrapped:
                 for start,line,rect,stops in wrapped[i]:
                     frame|=rect

@@ -1,7 +1,7 @@
 import sys,os,traceback
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
-VERSION='1.0.0'
+VERSION='1.0.1'
 VISIBLE_MODES=(0,2,3,4,5,6,7,8)
 os.chdir(ROOT)
 (ROOT/'tmp').mkdir(exist_ok=True)
@@ -110,14 +110,6 @@ class GlyphTextEdit(QPlainTextEdit):
             cached=(pm,w_ratio,h_ratio,asc_ratio)
             self._glyphPixCache={key:cached}
         return cached
-    def keyPressEvent(self,e):
-        # Forward canvas/tool/paste hotkeys to Editor instead of letting QListWidget swallow digits/Space as type-ahead search.
-        if (e.key()==Qt.Key_Space or ((e.modifiers()&~(Qt.KeypadModifier|Qt.GroupSwitchModifier))==Qt.NoModifier and Qt.Key_1<=e.key()<=Qt.Key_8)
-                or e.matches(QKeySequence.Undo) or e.matches(QKeySequence.Redo)
-                or e.matches(QKeySequence.Paste) or (e.key()==Qt.Key_V and bool(e.modifiers()&Qt.ControlModifier))
-                or e.key() in (Qt.Key_PageUp,Qt.Key_PageDown)):
-            self.host.keyPressEvent(e);return
-        super().keyPressEvent(e)
     def paintEvent(self,e):
         super().paintEvent(e)
         if not faces.GLYPH_IMAGES:return

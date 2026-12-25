@@ -151,12 +151,31 @@ def _match_tone_and_grain(patch,fill,mask):
             out+=grain[:,:,None]
     return np.clip(out,0,255)
 
-def smooth_paper(patch,mask):
+def _outer_ring_paper(patch,source,roi):
+    if source is None or roi is None:return None
+    rx,ry,rw,rh=roi
+    sh,sw=source.shape[:2]
+    pad=max(4,min(10,round(min(rw,rh)*.35)))
+    y0,y1=max(0,ry-pad),min(sh,ry+rh+pad)
+    x0,x1=max(0,rx-pad),min(sw,rx+rw+pad)
+    ring_mask=np.ones((y1-y0,x1-x0),dtype=bool)
+    ring_mask[max(0,ry-y0):min(y1-y0,ry+rh-y0),max(0,rx-x0):min(x1-x0,rx+rw-x0)]=False
+    ring_px=source[y0:y1,x0:x1][ring_mask].astype(float)
+    if len(ring_px)<24:return None
+    base=np.median(ring_px,axis=0)
+    clean=ring_px[np.max(np.abs(ring_px-base),axis=1)<=16]
+    if len(clean)>=.65*len(ring_px) and np.percentile(np.max(np.abs(clean-base),axis=1),94)<=6:
+        fill_col=np.clip(np.rint(np.median(clean,axis=0)),0,255).astype('uint8')
+        return np.broadcast_to(fill_col,patch.shape).copy()
+    return None
+
+def smooth_paper(patch,mask,source=None,roi=None):
     # Fit a plane through unmasked paper, only accept it on very smooth surfaces.
     h,w=mask.shape
     step=max(1,int(np.sqrt(w*h/9000)))
     yi,xi=np.where(mask[::step,::step]==0)
-    if len(xi)<max(16,.24*h*w/step**2):return None
+    if len(xi)<max(16,.24*h*w/step**2):
+        return _outer_ring_paper(patch,source,roi)
     ys=yi*step;xs=xi*step
     design=np.column_stack([np.ones_like(xs),xs,ys])
     obs=patch[ys,xs].astype(float)
@@ -169,6 +188,8 @@ def smooth_paper(patch,mask):
         base=np.median(border,axis=0)
         if (base.min()<225 or np.percentile(residual,94)>7 or
                 np.percentile(np.max(abs(obs-base),axis=1),99.5)>14):
+            if np.percentile(residual,88)<=4.5:
+                return _outer_ring_paper(patch,source,roi)
             return None
         return _match_tone_and_grain(patch,np.broadcast_to(base,patch.shape),mask)
     plane=coefs[0]+np.arange(w)[None,:,None]*coefs[1]+np.arange(h)[:,None,None]*coefs[2]
@@ -208,7 +229,7 @@ def repair_data(data,mode):
         source,patch,(x,y,w,h),color=data
         quad=None
     mask,bg=detect(patch,color,quad=quad)
-    fill=smooth_paper(patch,mask) if mode=='智能修复' else None
+    fill=smooth_paper(patch,mask,source=source,roi=(x,y,w,h)) if mode=='智能修复' else None
     label='底色拟合'
     if mode=='AI 精细':
         fill=fine_restore(source,mask,x,y,w,h)
@@ -240,7 +261,14 @@ def repair_data(data,mode):
             label='LaMa 局部修复' if mode!='AI 整框' else 'LaMa 整框修复'
     if label!='底色拟合':
         fill=_match_tone_and_grain(patch,fill,mask)
-    alpha=cv2.GaussianBlur(mask,(5,5),.8)[:,:,None].astype(np.float32)/255.
+        alpha=cv2.GaussianBlur(mask,(5,5),.8)[:,:,None].astype(np.float32)/255.
+    else:
+        # On confirmed smooth paper, cover any antialiased stroke halo cleanly without edge bleed.
+        clean_mask=cv2.dilate(mask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(3,3)))
+        halo=(np.max(np.abs(patch.astype(np.float32)-fill.astype(np.float32)),axis=2)>10)
+        clean_mask[halo]=255
+        alpha=cv2.GaussianBlur(clean_mask,(3,3),.6)[:,:,None].astype(np.float32)/255.
+        alpha=np.maximum(alpha,(clean_mask>0)[:,:,None].astype(np.float32))
     recovered=np.clip(np.rint(patch*(1-alpha)+fill*alpha),0,255).astype('uint8')
     ok,encoded=cv2.imencode('.png',recovered[:,:,::-1])
     if not ok:raise ValueError('无法生成修复图像。')

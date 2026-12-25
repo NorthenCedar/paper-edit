@@ -5,7 +5,7 @@ import pymupdf as pdf
 from PIL import Image
 from dataclasses import replace
 
-MARKS='，。！？、：；（）《》“”‘’…—'
+MARKS='，。！？、：；（）《》“”‘’「」『』【】〔〕…—～·'
 
 
 def measure(page,row,glyphs,x,z):

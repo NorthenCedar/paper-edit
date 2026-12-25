@@ -496,6 +496,68 @@ def _scan_ending(image,a,b,c,d,text):
     return c,text
 
 
+def _recover_gap_marks(ocr,image,found,pad):
+    """Recover isolated thin separators (e.g. '/', '·', '-', '|') missed by DBNet inside a user-boxed row."""
+    import cv2
+    if not found:return found
+    h_img,w_img=image.shape[:2]
+    items=[]
+    for poly,txt,sc in found:
+        pts=np.array(poly,dtype=np.float32).reshape(4,2)-pad
+        pts[:,0]=np.clip(pts[:,0],0,max(0,w_img-1))
+        pts[:,1]=np.clip(pts[:,1],0,max(0,h_img-1))
+        _,ang,_,_=polygon_geometry(pts)
+        a,b=pts.min(0); c,d=pts.max(0)
+        items.append((float(a),float(b),float(c),float(d),float(ang)))
+    # Group nearly horizontal detections into visual rows
+    rows=[]
+    for it in sorted(items,key=lambda x:(x[1],x[0])):
+        if abs(it[4])>=6.:continue
+        placed=False
+        for row in rows:
+            ref=row[-1]
+            h_ref=max(1.,ref[3]-ref[1]); h_it=max(1.,it[3]-it[1])
+            ov=min(ref[3],it[3])-max(ref[1],it[1])
+            if ov>=.45*min(h_ref,h_it) and .50<=h_it/h_ref<=2.0:
+                row.append(it); placed=True; break
+        if not placed:rows.append([it])
+    added=[]
+    for row in rows:
+        row.sort(key=lambda x:x[0])
+        if len(row)<2:continue
+        for prev,nxt in zip(row,row[1:]):
+            h_avg=((prev[3]-prev[1])+(nxt[3]-nxt[1]))*.5
+            gx0=int(math.ceil(prev[2]))+2
+            gx1=int(math.floor(nxt[0]))-2
+            if gx1-gx0<max(6,int(h_avg*.40)) or gx1-gx0>int(h_avg*14):continue
+            gy0=max(0,int(math.floor(min(prev[1],nxt[1])-h_avg*.15)))
+            gy1=min(h_img,int(math.ceil(max(prev[3],nxt[3])+h_avg*.15)))
+            if gy1-gy0<6:continue
+            gap_img=image[gy0:gy1,gx0:gx1]
+            mask,_=ink_mask(gap_img)
+            n,_,stats,_=cv2.connectedComponentsWithStats(mask)
+            if n<2 or n>5:continue
+            gh,gw=gap_img.shape[:2]
+            for i in range(1,n):
+                sx,sy,sw,sh,area=stats[i]
+                if area<max(6,int(h_avg*.18)):continue
+                if sx<=1 or sx+sw>=gw-1:continue
+                if sh<h_avg*.18 or sh>h_avg*1.25 or sw>h_avg*1.4:continue
+                mpad=max(6,int(h_avg*.35))
+                cx0,cy0=max(0,gx0+sx-mpad),max(0,gy0+sy-mpad)
+                cx1,cy1=min(w_img,gx0+sx+sw+mpad),min(h_img,gy0+sy+sh+mpad)
+                crop=image[cy0:cy1,cx0:cx1]
+                if min(crop.shape[:2])<6:continue
+                txt,sc=_rec_best(ocr,[crop,enhance_contrast(crop)],'',0.,min_gain=0.)
+                if not txt:continue
+                # Accept only genuine isolated punctuation/separator marks, never hallucinated CJK/letter noise.
+                if len(txt)<=2 and sc>=0.45 and all(c in '/\\|·•-—–:;+×=~.,' for c in txt):
+                    mx0,my0=float(gx0+sx+pad),float(gy0+sy+pad)
+                    mx1,my1=float(gx0+sx+sw+pad),float(gy0+sy+sh+pad)
+                    added.append(([[mx0,my0],[mx1,my0],[mx1,my1],[mx0,my1]],txt,sc))
+    return list(found)+added if added else found
+
+
 def _merge_focused_row(found):
     """Merge horizontal word fragments on the same row inside a user-selected box."""
     if not found or len(found)<2:return found
@@ -528,7 +590,7 @@ def _merge_focused_row(found):
             prev=cur[-1]
             gap=it[4]-prev[6]
             h_avg=((prev[7]-prev[5])+(it[7]-it[5]))*.5
-            if gap<=h_avg*2.2:
+            if gap<=h_avg*1.15:
                 cur.append(it)
             else:
                 pts=np.vstack([x[0] for x in cur])
@@ -585,6 +647,8 @@ def _recognize_locked(image,z,x,y,limit,focused=False,cancelled=lambda:False):
         if txt:
             h0,w0=image.shape[:2]
             found=[([[pad,pad],[pad+w0-1,pad],[pad+w0-1,pad+h0-1],[pad,pad+h0-1]],txt,sc)]
+    if focused and found:
+        found=_recover_gap_marks(ocr,image,found,pad)
     if focused and found and len(found)>1:
         found=_merge_focused_row(found)
     out=[]

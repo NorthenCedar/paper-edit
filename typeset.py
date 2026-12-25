@@ -35,6 +35,40 @@ def break_lines(text,face,size,width,indent=0.):
 def space(page,b):
     """Read visible obstacles and the closest matching margins without editing them."""
     r=b.box
+    if b.kind=='ocr' and b.cell is None and abs(getattr(b,'angle',0.))<1.8:
+        # Allow scanned paragraphs on clean plain paper to grow downward into empty blank space below.
+        from engine import render
+        import numpy as np
+        pagebox=page.rect
+        unit=max(6.,b.size)
+        pad=max(4.,unit*.45)
+        max_below=min(pagebox.height-12.,r.y1+unit*max(1.25,b.leading)*4.)
+        for a in page.annots():
+            if a.rect.x0<r.x1 and a.rect.x1>r.x0 and a.rect.y0>=r.y1-.1:max_below=min(max_below,a.rect.y0-pad)
+        for w in page.widgets():
+            if w.rect.x0<r.x1 and w.rect.x1>r.x0 and w.rect.y0>=r.y1-.1:max_below=min(max_below,w.rect.y0-pad)
+        for x in page.get_links():
+            fr=x.get('from')
+            if fr and fr.x0<r.x1 and fr.x1>r.x0 and fr.y0>=r.y1-.1:max_below=min(max_below,fr.y0-pad)
+        strip=pdf.Rect(r.x0,r.y1+2.,r.x1,max_below)&pagebox
+        if strip.width>=12 and strip.height>=unit*.9:
+            try:
+                arr,z,_,_=render(page,min(2.5,900./max(1.,strip.width)),strip)
+                if min(arr.shape[:2])>=6:
+                    top_band=arr[:min(6,arr.shape[0])].reshape(-1,3).astype(float)
+                    paper=np.median(top_band,axis=0)
+                    if np.percentile(np.max(np.abs(top_band-paper),axis=1),90)<18:
+                        diff=np.max(np.abs(arr.astype(float)-paper),axis=2)
+                        ink_rows=np.where((diff>36).sum(axis=1)>=max(3,int(arr.shape[1]*.005)))[0]
+                        if len(ink_rows):
+                            clear_y=strip.y0+float(ink_rows[0])/z-pad
+                        else:
+                            clear_y=strip.y1
+                        if clear_y>r.y1+2.:
+                            return pdf.Rect(r.x0,r.y0,r.x1,clear_y),'left'
+            except Exception:
+                pass
+        return pdf.Rect(r),'left'
     if b.kind!='text' or not b.areas:return pdf.Rect(r),'left'
     pagebox=page.rect
     unit=b.size

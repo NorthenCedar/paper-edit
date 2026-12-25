@@ -57,9 +57,13 @@ class Plan:
                 scan_slots._search(page,row,text,mapped)
                 members.append((len(logical),text,row.box))
             logical+=text
-        src=pdf.Rect(self.source[0].box)
-        for r in self.source[1:]:src|=r.box
-        flow_edit.remember(page,src,members,logical,self.lines[0][0].baseline)
+        if self.lines:
+            if self.source:
+                src=pdf.Rect(self.source[0].box)
+                for r in self.source[1:]:src|=r.box
+            else:
+                src=pdf.Rect(self.frame)
+            flow_edit.remember(page,src,members,logical,self.lines[0][0].baseline)
 
 
 def _center(row):
@@ -108,33 +112,48 @@ def _check_blank(page,rect):
 
 def _layout(page,block,rows,model,text,start,extend):
     lines=block.region_lines
-    first=lines[start]
+    append_only=start>=len(lines)
+    ref_idx=len(lines)-1 if append_only else start
+    first=lines[ref_idx]
     size=first.size
     step=_step(lines,rows)
     metric=font(first.family)
     offset=sum(len(r.text)+1 for r in lines[:start])
-    old=block.text[offset:]
+    old='' if append_only else block.text[offset:]
     new=text[offset:]
-    x=rows[start].stops[0][1]
+    x=rows[ref_idx].stops[0][1]
     base=first.box.y0+first.baseline
-    top=base-rows[start].top
-    height=rows[start].bottom-rows[start].top
-    width=max(r.stops[-1][1]-x for r in rows[start:])
-    width=max(width,block.box.x1-x,2*size)
-    if extend:
+    top=base-rows[ref_idx].top
+    height=rows[ref_idx].bottom-rows[ref_idx].top
+    width=max(r.stops[-1][1]-x for r in rows[ref_idx:])
+    width=max(width,block.box.x1-x,*(metric.text_length(l.text,fontsize=size)+.5 for l in lines[ref_idx:]),2*size)
+    if append_only:
+        limit=page.rect.x1-x-max(5,min(22,x*.4))
+        width=max(width,min(limit,max(r.stops[-1][1]-x for r in rows)))
+    elif extend:
         # Shift+Enter after typing beyond the old right edge must not push
         # that already visible suffix down a second time.
         limit=page.rect.x1-x-max(5,min(22,x*.4))
         width=max(width,min(limit,metric.text_length(new.split('\n',1)[0],fontsize=size)))
-    result=Plan(pdf.Rect(block.box),rows[:start],lines[start:])
+    result=Plan(pdf.Rect(block.box),list(rows) if append_only else rows[:start],() if append_only else lines[start:])
     # Physical scan lines may flow together. A newline typed by the user
     # always starts a fresh line, including at the very end of the document.
     if len(text)>60000:raise OverflowError('单次修改请控制在 6 万字以内。')
-    compact,positions,origins,soft=_match(page,lines[start:],old,new,offset,rows[start:])
+    if append_only:
+        compact=new
+        positions=[offset+i for i in range(len(new))]+[offset+len(new)]
+        origins={}
+        soft=set()
+    else:
+        compact,positions,origins,soft=_match(page,lines[start:],old,new,offset,rows[start:])
     result.soft={qtpos(text,i) for i in soft}
     for k,(line,ids,hard) in enumerate(_empty_or_text(compact,positions,width,metric,size)):
-        dy=(_center(rows[start+k])-_center(rows[start]) if start+k<len(rows)
-            else _center(rows[-1])-_center(rows[start])+step*(start+k-len(rows)+1))
+        if append_only:
+            dy=step*(k+1)
+            hard=True if k==0 else hard
+        else:
+            dy=(_center(rows[start+k])-_center(rows[start]) if start+k<len(rows)
+                else _center(rows[-1])-_center(rows[start])+step*(start+k-len(rows)+1))
         y=base+dy
         if y-top+height>page.rect.y1:raise OverflowError('下方已到页边，请选择「自动续页」。')
         pen=x
@@ -150,7 +169,7 @@ def _layout(page,block,rows,model,text,start,extend):
         result.rows.append(mapped)
         result.lines.append((replace(first,box=rect,baseline=top,text=line),line,mapped,hard))
     result.frame&=page.rect
-    _compose(page,result,model,rows[start:],origins,text)
+    _compose(page,result,model,() if append_only else rows[start:],origins,text,all_lines=lines)
     return result
 
 
@@ -212,8 +231,10 @@ def prepare(h):
     parts=text.split('\n')
     start=0
     while start<min(len(lines),len(parts)) and lines[start].text==parts[start]:start+=1
-    start=min(start,len(lines)-1,len(parts)-1)
-    extend=start==len(lines)-1 and len(parts[start])>len(lines[start].text)
+    append_only=start==len(lines) and len(parts)>len(lines)
+    if not append_only:
+        start=min(start,len(lines)-1,len(parts)-1)
+    extend=(not append_only) and start==len(lines)-1 and len(parts[start])>len(lines[start].text)
     if len(parts)==len(lines):
         if len(lines[start].text)==len(parts[start]):return
         if start+1==len(lines):
@@ -224,9 +245,10 @@ def prepare(h):
         elif not _joinable(lines[start],lines[start+1],h.originalRows[start],h.originalRows[start+1]):return
     import text_format
     if text_format.styles(h.box) or b.styles:return
-    if any(r.kind!='ocr' or r.cell is not None or abs(r.angle)>=1.8 for r in lines[start:]):return
+    check_lines=lines if append_only else lines[start:]
+    if any(r.kind!='ocr' or r.cell is not None or abs(r.angle)>=1.8 for r in check_lines):return
     if any(len(r.stops)!=len(l.text)+1 for l,r in zip(lines,h.originalRows)):return
-    if not any(l.scan_grid or l.source.startswith('PaperScan:') for l in lines[start:]):return
+    if not any(l.scan_grid or l.source.startswith('PaperScan:') for l in lines):return
     try:return _layout(h.page,b,h.originalRows,h.scanMatch,text,start,extend)
     except OverflowError as e:
         return Plan(pdf.Rect(b.box),h.originalRows,(),error=str(e))
@@ -238,7 +260,7 @@ def _band(row):
     return min(row.box.y0,base-.82*row.size),max(row.box.y1,base+.29*row.size)
 
 
-def _compose(page,plan,model,original,origins,text):
+def _compose(page,plan,model,original,origins,text,all_lines=()):
     """Keep stationary characters in the source image. Copy moving runs
     before any wipe, so even overlapping line moves preserve their ink."""
     from native_spans import _fragments
@@ -274,7 +296,9 @@ def _compose(page,plan,model,original,origins,text):
             while j<len(r.text) and (i,j) not in stationary:j+=1
             xs=original[i].stops
             y0,y1=_band(r)
-            rect=pdf.Rect(xs[first][1],y0,min(xs[j][1],r.box.x1),y1)&page.rect
+            x0=min(xs[first][1],r.box.x0) if first==0 else xs[first][1]
+            x1=max(xs[j][1],r.box.x1) if j==len(r.text) else min(xs[j][1],r.box.x1)
+            rect=pdf.Rect(x0,y0,x1,y1)&page.rect
             if rect.is_empty:continue
             _protected(page,rect)
             a=render(page,3,rect)[0]
@@ -319,11 +343,14 @@ def _compose(page,plan,model,original,origins,text):
                         Image.fromarray(pixels).save(buf,format='PNG',compress_level=1)
                         plan.images.append((box,buf.getvalue(),None,part,len(part),0))
                         continue
-            origin=source[min(k,len(source)-1)]
+            origin=source[min(k,len(source)-1)] if source else all_lines[-1]
             data=model.raster(origin,part,origin.size)
             if not data:
-                origin=source[0]
-                data=model.raster(origin,part,origin.size)
+                cands=(source[0],*all_lines) if source else all_lines
+                for cand in cands:
+                    data=model.raster(cand,part,origin.size)
+                    if data:
+                        origin=cand;break
             if not data:raise OverflowError('无法匹配这行的原字迹，请调整选区或选择「适应原框」。')
             png,w,h,dy,used,made=data
             cy=mapped.top+row.baseline+dy
